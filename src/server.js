@@ -1,0 +1,485 @@
+// MAILbutSMART – Webserver & API
+import express from 'express';
+import multer from 'multer';
+import bcrypt from 'bcryptjs';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import QRCode from 'qrcode';
+import * as otp from 'otplib';
+import { db, encrypt, decrypt, userSettings, totpRequired } from './db.js';
+import * as ldap from './ldap.js';
+import * as imap from './imap.js';
+import * as smtp from './smtp.js';
+import * as cal from './calendar.js';
+import { startAutoreply, isActive } from './autoreply.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+const PORT = Number(process.env.PORT || 8080);
+const SESSION_DAYS = Number(process.env.SESSION_DAYS || 14);
+
+const app = express();
+app.set('trust proxy', true);
+app.disable('x-powered-by');
+app.use(express.json({ limit: '30mb' }));
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: Number(process.env.MAX_ATTACHMENT_MB || 25) * 1024 * 1024 } });
+
+// ---------- Sicherheits-Header ----------
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data:; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'");
+  next();
+});
+
+// ---------- Hilfsfunktionen ----------
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const bad = (msg, status = 400) => Object.assign(new Error(msg), { status });
+
+function parseCookies(req) {
+  return Object.fromEntries((req.headers.cookie || '').split(';').map((c) => c.trim().split('=')).filter((p) => p[0]).map(([k, ...v]) => [k, decodeURIComponent(v.join('='))]));
+}
+function setSession(req, res, userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  db.prepare('INSERT INTO sessions (token, user_id, expires) VALUES (?, ?, ?)').run(token, userId, Date.now() + SESSION_DAYS * 86400_000);
+  res.setHeader('Set-Cookie', `mbs=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${req.secure ? '; Secure' : ''}`);
+}
+function publicUser(u) {
+  return {
+    id: u.id, username: u.username, displayName: u.display_name, isAdmin: !!u.is_admin, totp: !!u.totp_secret,
+    totpRequired: totpRequired(u), mustSetupTotp: totpRequired(u) && !u.totp_secret, authSource: u.auth_source, settings: userSettings(u),
+  };
+}
+
+// Schutz gegen Cross-Site-Anfragen: ändernde Aufrufe brauchen unseren Header
+app.use('/api', (req, res, next) => {
+  if (req.method !== 'GET' && req.headers['x-mbs'] !== '1') return res.status(403).json({ error: 'Ungültige Anfrage' });
+  next();
+});
+
+function auth(req, res, next) {
+  const token = parseCookies(req).mbs;
+  const row = token && db.prepare('SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ? AND s.expires > ?').get(token, Date.now());
+  if (!row) return res.status(401).json({ error: 'Nicht angemeldet' });
+  req.user = row; req.token = token;
+  // Pflicht-2FA: bis zur Einrichtung sind nur Profil, 2FA-Einrichtung und Abmelden erlaubt
+  if (totpRequired(row) && !row.totp_secret && !TOTP_SETUP_PATHS.has(req.originalUrl.split('?')[0])) {
+    return res.status(403).json({ error: 'Bitte zuerst die Zwei-Faktor-Anmeldung einrichten.', code: 'totp_setup_required' });
+  }
+  next();
+}
+const TOTP_SETUP_PATHS = new Set(['/api/me', '/api/me/totp/setup', '/api/me/totp/enable', '/api/logout']);
+const admin = (req, res, next) => (req.user.is_admin ? next() : res.status(403).json({ error: 'Nur für Administratoren' }));
+
+// ---------- Ersteinrichtung & Anmeldung ----------
+const attempts = new Map();
+function throttle(key) {
+  const now = Date.now();
+  const a = (attempts.get(key) || []).filter((t) => now - t < 15 * 60_000);
+  if (a.length >= 10) throw bad('Zu viele Anmeldeversuche – bitte 15 Minuten warten.', 429);
+  a.push(now); attempts.set(key, a);
+}
+
+app.get('/api/setup-status', (req, res) => res.json({ needsSetup: db.prepare('SELECT COUNT(*) n FROM users').get().n === 0, ldap: ldap.getConfig().enabled }));
+
+app.post('/api/setup', wrap(async (req, res) => {
+  if (db.prepare('SELECT COUNT(*) n FROM users').get().n > 0) throw bad('Bereits eingerichtet', 409);
+  const { username, password, displayName } = req.body || {};
+  if (!username || !password || password.length < 10) throw bad('Benutzername und ein Passwort mit mindestens 10 Zeichen angeben.');
+  const r = db.prepare('INSERT INTO users (username, display_name, password_hash, is_admin) VALUES (?, ?, ?, 1)').run(username.trim(), displayName || username, bcrypt.hashSync(password, 12));
+  setSession(req, res, r.lastInsertRowid);
+  res.json({ ok: true });
+}));
+
+app.post('/api/login', wrap(async (req, res) => {
+  const { username = '', password = '', totp } = req.body || {};
+  throttle(`${req.ip}|${username.toLowerCase()}`);
+  let u = db.prepare('SELECT * FROM users WHERE username = ?').get(username.trim());
+  if (u && u.auth_source === 'local') {
+    if (!bcrypt.compareSync(password, u.password_hash)) throw bad('Benutzername oder Passwort falsch.', 401);
+  } else {
+    // LDAP / Active Directory
+    const cfg = ldap.getConfig();
+    if (!cfg.enabled) throw bad(u ? 'Die LDAP-Anmeldung ist derzeit ausgeschaltet.' : 'Benutzername oder Passwort falsch.', 401);
+    const info = await ldap.authenticate(username.trim(), password);
+    if (!info) throw bad('Benutzername oder Passwort falsch.', 401);
+    u = db.prepare("SELECT * FROM users WHERE ldap_dn = ? OR (username = ? AND auth_source = 'ldap')").get(info.dn, info.username);
+    if (db.prepare("SELECT 1 FROM users WHERE username = ? AND auth_source = 'local'").get(info.username)) throw bad('Es gibt bereits einen lokalen Benutzer mit diesem Namen – bitte den Administrator fragen.', 409);
+    if (!u) {
+      const r = db.prepare("INSERT INTO users (username, display_name, password_hash, is_admin, auth_source, ldap_dn) VALUES (?, ?, '!ldap', ?, 'ldap', ?)")
+        .run(info.username, info.displayName, info.isAdmin ? 1 : 0, info.dn);
+      u = db.prepare('SELECT * FROM users WHERE id = ?').get(r.lastInsertRowid);
+      console.log(`[ldap] Benutzer ${info.username} angelegt`);
+    } else {
+      db.prepare('UPDATE users SET username = ?, display_name = ?, ldap_dn = ?, is_admin = CASE WHEN ? THEN ? ELSE is_admin END WHERE id = ?')
+        .run(info.username, info.displayName, info.dn, info.adminManaged ? 1 : 0, info.isAdmin ? 1 : 0, u.id);
+      u = db.prepare('SELECT * FROM users WHERE id = ?').get(u.id);
+    }
+  }
+  if (u.totp_secret) {
+    if (!totp) return res.json({ needTotp: true });
+    const ok = (await otp.verify({ secret: decrypt(u.totp_secret), token: String(totp).replace(/\s/g, ''), epochTolerance: 30 }))?.valid;
+    if (!ok) throw bad('Der Bestätigungscode ist ungültig.', 401);
+  }
+  attempts.delete(`${req.ip}|${username.toLowerCase()}`);
+  db.prepare("UPDATE users SET last_login = datetime('now') WHERE id = ?").run(u.id);
+  setSession(req, res, u.id);
+  res.json({ ok: true, mustSetupTotp: totpRequired(u) && !u.totp_secret });
+}));
+
+app.post('/api/logout', auth, (req, res) => {
+  db.prepare('DELETE FROM sessions WHERE token = ?').run(req.token);
+  res.setHeader('Set-Cookie', 'mbs=; Path=/; Max-Age=0');
+  res.json({ ok: true });
+});
+
+app.get('/api/me', auth, (req, res) => res.json(publicUser(req.user)));
+app.put('/api/me', auth, (req, res) => {
+  const { displayName, settings } = req.body || {};
+  const s = { ...userSettings(req.user), ...(settings || {}) };
+  db.prepare('UPDATE users SET display_name = COALESCE(?, display_name), settings = ? WHERE id = ?').run(displayName ?? null, JSON.stringify(s), req.user.id);
+  res.json(publicUser(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id)));
+});
+app.post('/api/me/password', auth, (req, res) => {
+  if (req.user.auth_source !== 'local') throw bad('Dein Passwort wird im Verzeichnis (LDAP/AD) verwaltet.');
+  const { current, password } = req.body || {};
+  if (!bcrypt.compareSync(current || '', req.user.password_hash)) throw bad('Aktuelles Passwort ist falsch.', 401);
+  if (!password || password.length < 10) throw bad('Das neue Passwort braucht mindestens 10 Zeichen.');
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(bcrypt.hashSync(password, 12), req.user.id);
+  db.prepare('DELETE FROM sessions WHERE user_id = ? AND token <> ?').run(req.user.id, req.token);
+  res.json({ ok: true });
+});
+
+// Zwei-Faktor-Anmeldung (TOTP, z. B. Microsoft/Google Authenticator, Bitwarden)
+const pendingTotp = new Map();
+app.post('/api/me/totp/setup', auth, wrap(async (req, res) => {
+  if (req.user.totp_secret) throw bad('Die Zwei-Faktor-Anmeldung ist bereits eingerichtet.', 409);
+  const secret = otp.generateSecret();
+  pendingTotp.set(req.user.id, secret);
+  const uri = otp.generateURI({ issuer: 'MAILbutSMART', label: req.user.username, secret });
+  res.json({ secret, qr: await QRCode.toDataURL(uri, { margin: 1, width: 220, color: { dark: '#0B1626', light: '#FFFFFF' } }) });
+}));
+app.post('/api/me/totp/enable', auth, wrap(async (req, res) => {
+  const secret = pendingTotp.get(req.user.id);
+  if (!secret) throw bad('Bitte die Einrichtung neu starten.');
+  const ok = (await otp.verify({ secret, token: String(req.body?.token || '').replace(/\s/g, ''), epochTolerance: 30 }))?.valid;
+  if (!ok) throw bad('Code stimmt nicht – Uhrzeit am Handy prüfen und erneut versuchen.');
+  db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').run(encrypt(secret), req.user.id);
+  pendingTotp.delete(req.user.id);
+  res.json({ ok: true });
+}));
+app.delete('/api/me/totp', auth, wrap(async (req, res) => {
+  if (totpRequired(req.user)) throw bad(req.user.is_admin ? 'Für Administratoren ist die Zwei-Faktor-Anmeldung Pflicht.' : 'Die Zwei-Faktor-Anmeldung wurde für dein Konto vom Administrator verpflichtend gemacht.', 403);
+  const code = String(req.body?.token || '').replace(/\s/g, '');
+  const ok = code && (await otp.verify({ secret: decrypt(req.user.totp_secret), token: code, epochTolerance: 30 }))?.valid;
+  if (!ok) throw bad('Der Bestätigungscode ist ungültig.', 401);
+  db.prepare('UPDATE users SET totp_secret = NULL WHERE id = ?').run(req.user.id);
+  res.json({ ok: true });
+}));
+
+// ---------- Benutzerverwaltung (Admin) ----------
+app.get('/api/admin/users', auth, admin, (req, res) => {
+  res.json(db.prepare(`SELECT u.id, u.username, u.display_name AS displayName, u.is_admin AS isAdmin, u.totp_secret IS NOT NULL AS totp, u.created_at AS createdAt,
+    u.require_totp AS requireTotp, u.auth_source AS authSource, u.last_login AS lastLogin,
+    (SELECT COUNT(*) FROM accounts a WHERE a.user_id = u.id) AS accounts FROM users u ORDER BY u.username`).all());
+});
+app.post('/api/admin/users', auth, admin, (req, res) => {
+  const { username, password, displayName, isAdmin, requireTotp } = req.body || {};
+  if (!username || !password || password.length < 10) throw bad('Benutzername und ein Passwort mit mindestens 10 Zeichen angeben.');
+  if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username.trim())) throw bad('Diesen Benutzernamen gibt es schon.', 409);
+  db.prepare('INSERT INTO users (username, display_name, password_hash, is_admin, require_totp) VALUES (?, ?, ?, ?, ?)').run(username.trim(), displayName || username, bcrypt.hashSync(password, 12), isAdmin ? 1 : 0, requireTotp ? 1 : 0);
+  res.json({ ok: true });
+});
+app.put('/api/admin/users/:id', auth, admin, (req, res) => {
+  const { password, displayName, isAdmin, resetTotp, requireTotp } = req.body || {};
+  const id = Number(req.params.id);
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+  if (!target) throw bad('Benutzer nicht gefunden', 404);
+  if (password && target.auth_source !== 'local') throw bad('Das Passwort dieses Benutzers wird im Verzeichnis (LDAP/AD) verwaltet.');
+  if (requireTotp !== undefined) db.prepare('UPDATE users SET require_totp = ? WHERE id = ?').run(requireTotp ? 1 : 0, id);
+  if (id === req.user.id && isAdmin === false) throw bad('Du kannst dir selbst die Admin-Rechte nicht entziehen.');
+  if (password) {
+    if (password.length < 10) throw bad('Das Passwort braucht mindestens 10 Zeichen.');
+    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(bcrypt.hashSync(password, 12), id);
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+  }
+  if (displayName !== undefined) db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(displayName, id);
+  if (isAdmin !== undefined) db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(isAdmin ? 1 : 0, id);
+  if (resetTotp) { db.prepare('UPDATE users SET totp_secret = NULL WHERE id = ?').run(id); db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id); }
+  res.json({ ok: true });
+});
+app.delete('/api/admin/users/:id', auth, admin, (req, res) => {
+  const id = Number(req.params.id);
+  if (id === req.user.id) throw bad('Du kannst dich nicht selbst löschen.');
+  for (const a of db.prepare('SELECT id FROM accounts WHERE user_id = ?').all(id)) imap.dropClient(a.id);
+  db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  res.json({ ok: true });
+});
+
+// ---------- LDAP / Active Directory (Admin) ----------
+app.get('/api/admin/ldap', auth, admin, (req, res) => res.json(ldap.publicConfig()));
+app.put('/api/admin/ldap', auth, admin, (req, res) => { ldap.saveConfig(req.body || {}); res.json(ldap.publicConfig()); });
+app.post('/api/admin/ldap/test', auth, admin, wrap(async (req, res) => {
+  const { testUser, ...cfg } = req.body || {};
+  res.json(await ldap.test(cfg, String(testUser || '').trim()));
+}));
+
+// ---------- Postfächer ----------
+function publicAccount(a) {
+  const { password_enc, user_id, ...rest } = a;
+  const ar = db.prepare('SELECT enabled, start_at, end_at FROM autoreply WHERE account_id = ?').get(a.id);
+  return { ...rest, imap_secure: !!a.imap_secure, smtp_secure: !!a.smtp_secure, hasPassword: !!password_enc, autoreplyActive: isActive(ar) };
+}
+function accountInput(b) {
+  const a = {
+    name: (b.name || b.email || '').trim(), email: (b.email || '').trim(), sender_name: (b.sender_name || '').trim(),
+    imap_host: (b.imap_host || '').trim(), imap_port: Number(b.imap_port) || 993, imap_secure: b.imap_secure === false ? 0 : 1,
+    smtp_host: (b.smtp_host || '').trim(), smtp_port: Number(b.smtp_port) || 587, smtp_secure: b.smtp_secure ? 1 : 0,
+    username: (b.username || b.email || '').trim(),
+  };
+  if (!a.email || !a.imap_host || !a.smtp_host) throw bad('E-Mail-Adresse, IMAP- und SMTP-Server sind Pflicht.');
+  return a;
+}
+async function testAccount(a, password) {
+  await imap.testImap(imap.imapConfig(a, password)).catch((e) => { throw bad(`IMAP: ${e.message}`, 502); });
+  await smtp.testSmtp(smtp.smtpConfig(a, password)).catch((e) => { throw bad(`SMTP: ${e.message}`, 502); });
+}
+
+app.get('/api/accounts', auth, (req, res) => res.json(db.prepare('SELECT * FROM accounts WHERE user_id = ? ORDER BY sort, id').all(req.user.id).map(publicAccount)));
+app.post('/api/accounts/test', auth, wrap(async (req, res) => {
+  const a = accountInput(req.body);
+  let pw = req.body.password;
+  if (!pw && req.body.id) pw = decrypt(imap.getAccount(req.body.id, req.user.id).password_enc);
+  await testAccount(a, pw);
+  res.json({ ok: true });
+}));
+app.post('/api/accounts', auth, wrap(async (req, res) => {
+  const a = accountInput(req.body);
+  if (!req.body.password) throw bad('Bitte das Postfach-Passwort angeben.');
+  if (!req.body.skipTest) await testAccount(a, req.body.password);
+  const sort = db.prepare('SELECT COALESCE(MAX(sort), 0) + 1 s FROM accounts WHERE user_id = ?').get(req.user.id).s;
+  const r = db.prepare(`INSERT INTO accounts (user_id, name, email, sender_name, imap_host, imap_port, imap_secure, smtp_host, smtp_port, smtp_secure, username, password_enc, sort)
+    VALUES (@user_id, @name, @email, @sender_name, @imap_host, @imap_port, @imap_secure, @smtp_host, @smtp_port, @smtp_secure, @username, @password_enc, @sort)`)
+    .run({ ...a, user_id: req.user.id, password_enc: encrypt(req.body.password), sort });
+  res.json(publicAccount(db.prepare('SELECT * FROM accounts WHERE id = ?').get(r.lastInsertRowid)));
+}));
+app.put('/api/accounts/:id', auth, wrap(async (req, res) => {
+  const old = imap.getAccount(req.params.id, req.user.id);
+  const b = req.body || {};
+  if (b.sig_new !== undefined || b.sig_reply !== undefined) {
+    db.prepare('UPDATE accounts SET sig_new = ?, sig_reply = ? WHERE id = ?').run(b.sig_new ?? old.sig_new, b.sig_reply ?? old.sig_reply, old.id);
+    if (!b.email) return res.json(publicAccount(db.prepare('SELECT * FROM accounts WHERE id = ?').get(old.id)));
+  }
+  const a = accountInput({ ...old, ...b, imap_secure: b.imap_secure ?? !!old.imap_secure, smtp_secure: b.smtp_secure ?? !!old.smtp_secure });
+  const pw = b.password || decrypt(old.password_enc);
+  const connChanged = ['imap_host', 'imap_port', 'imap_secure', 'smtp_host', 'smtp_port', 'smtp_secure', 'username'].some((k) => String(a[k]) !== String(old[k])) || !!b.password;
+  if (connChanged && !b.skipTest) await testAccount(a, pw);
+  db.prepare(`UPDATE accounts SET name=@name, email=@email, sender_name=@sender_name, imap_host=@imap_host, imap_port=@imap_port, imap_secure=@imap_secure,
+    smtp_host=@smtp_host, smtp_port=@smtp_port, smtp_secure=@smtp_secure, username=@username, password_enc=@password_enc WHERE id=@id`)
+    .run({ ...a, password_enc: encrypt(pw), id: old.id });
+  if (connChanged) imap.dropClient(old.id);
+  res.json(publicAccount(db.prepare('SELECT * FROM accounts WHERE id = ?').get(old.id)));
+}));
+app.delete('/api/accounts/:id', auth, (req, res) => {
+  const a = imap.getAccount(req.params.id, req.user.id);
+  imap.dropClient(a.id);
+  db.prepare('DELETE FROM accounts WHERE id = ?').run(a.id);
+  res.json({ ok: true });
+});
+app.post('/api/accounts/order', auth, (req, res) => {
+  const st = db.prepare('UPDATE accounts SET sort = ? WHERE id = ? AND user_id = ?');
+  (req.body?.ids || []).forEach((id, i) => st.run(i, id, req.user.id));
+  res.json({ ok: true });
+});
+
+// ---------- Ordner ----------
+const acc = (req) => imap.getAccount(req.params.id, req.user.id);
+app.get('/api/accounts/:id/folders', auth, wrap(async (req, res) => res.json(await imap.listFolders(acc(req)))));
+app.post('/api/accounts/:id/folders', auth, wrap(async (req, res) => {
+  const name = String(req.body?.name || '').trim();
+  if (!name || /[\\/*%]/.test(name)) throw bad('Ungültiger Ordnername.');
+  res.json({ path: await imap.createFolder(acc(req), req.body.parent || '', name) });
+}));
+app.put('/api/accounts/:id/folders', auth, wrap(async (req, res) => {
+  const name = String(req.body?.name || '').trim();
+  if (!name) throw bad('Ungültiger Ordnername.');
+  res.json({ path: await imap.renameFolder(acc(req), req.body.path, name) });
+}));
+app.delete('/api/accounts/:id/folders', auth, wrap(async (req, res) => { await imap.deleteFolder(acc(req), req.body.path); res.json({ ok: true }); }));
+app.post('/api/accounts/:id/folders/empty', auth, wrap(async (req, res) => { await imap.emptyFolder(acc(req), req.body.path); res.json({ ok: true }); }));
+app.post('/api/accounts/:id/folders/read', auth, wrap(async (req, res) => { await imap.markAllSeen(acc(req), req.body.path); res.json({ ok: true }); }));
+
+// ---------- Nachrichten ----------
+app.get('/api/accounts/:id/messages', auth, wrap(async (req, res) => {
+  const { folder = 'INBOX', page = 0, search = '', filter = '' } = req.query;
+  res.json(await imap.listMessages(acc(req), folder, { page: Number(page), search: String(search).slice(0, 200), filter }));
+}));
+app.get('/api/accounts/:id/message', auth, wrap(async (req, res) => {
+  const s = userSettings(req.user);
+  res.json(await imap.getMessage(acc(req), req.query.folder, Number(req.query.uid), { markSeen: req.query.peek !== '1' && s.markRead !== 'never' }));
+}));
+app.get('/api/accounts/:id/message/attachment', auth, wrap(async (req, res) => {
+  const a = await imap.getAttachment(acc(req), req.query.folder, Number(req.query.uid), Number(req.query.index));
+  const safeInline = /^image\/(png|jpe?g|gif|webp)$|^application\/pdf$|^text\/plain$/i.test(a.contentType);
+  res.setHeader('Content-Type', safeInline ? a.contentType : 'application/octet-stream');
+  res.setHeader('Content-Disposition', `${req.query.download === '1' || !safeInline ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(a.filename || 'anhang')}`);
+  res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox");
+  res.send(a.content);
+}));
+app.get('/api/accounts/:id/message/source', auth, wrap(async (req, res) => {
+  const src = await imap.getSource(acc(req), req.query.folder, Number(req.query.uid));
+  res.setHeader('Content-Type', 'message/rfc822');
+  res.setHeader('Content-Disposition', `attachment; filename="nachricht-${Number(req.query.uid)}.eml"`);
+  res.send(src);
+}));
+app.post('/api/accounts/:id/messages/flags', auth, wrap(async (req, res) => {
+  const { folder, uids, seen, flagged } = req.body;
+  await imap.setFlags(acc(req), folder, uids.map(Number), { seen, flagged });
+  res.json({ ok: true });
+}));
+app.post('/api/accounts/:id/messages/move', auth, wrap(async (req, res) => {
+  const { folder, uids, target } = req.body;
+  await imap.moveMessages(acc(req), folder, uids.map(Number), target);
+  res.json({ ok: true });
+}));
+app.post('/api/accounts/:id/messages/delete', auth, wrap(async (req, res) => {
+  const { folder, uids, permanent } = req.body;
+  await imap.deleteMessages(acc(req), folder, uids.map(Number), { permanent });
+  res.json({ ok: true });
+}));
+app.post('/api/accounts/:id/messages/archive', auth, wrap(async (req, res) => {
+  const a = acc(req);
+  const target = await imap.ensureSpecialFolder(a, '\\Archive', 'Archive');
+  await imap.moveMessages(a, req.body.folder, req.body.uids.map(Number), target);
+  res.json({ ok: true });
+}));
+
+// Senden & Entwürfe (multipart: Feld "data" = JSON, Dateien = "files")
+app.post('/api/accounts/:id/send', auth, upload.array('files'), wrap(async (req, res) => {
+  const data = JSON.parse(req.body.data || '{}');
+  if (![...(data.to || []), ...(data.cc || []), ...(data.bcc || [])].length) throw bad('Bitte mindestens einen Empfänger angeben.');
+  await smtp.sendMail(acc(req), data, req.files);
+  res.json({ ok: true });
+}));
+app.post('/api/accounts/:id/draft', auth, upload.array('files'), wrap(async (req, res) => {
+  res.json(await smtp.saveDraft(acc(req), JSON.parse(req.body.data || '{}'), req.files));
+}));
+
+// Empfänger-Vorschläge
+app.get('/api/recipients', auth, (req, res) => {
+  const q = `%${String(req.query.q || '').trim()}%`;
+  res.json(db.prepare('SELECT address, name FROM recipients WHERE user_id = ? AND (address LIKE ? OR name LIKE ?) ORDER BY used DESC, last_used DESC LIMIT 8').all(req.user.id, q, q));
+});
+
+// ---------- Signaturen ----------
+app.get('/api/signatures', auth, (req, res) => res.json(db.prepare('SELECT id, name, html FROM signatures WHERE user_id = ? ORDER BY name').all(req.user.id)));
+app.post('/api/signatures', auth, (req, res) => {
+  const r = db.prepare('INSERT INTO signatures (user_id, name, html) VALUES (?, ?, ?)').run(req.user.id, req.body?.name || 'Signatur', req.body?.html || '');
+  res.json({ id: r.lastInsertRowid });
+});
+app.put('/api/signatures/:id', auth, (req, res) => {
+  db.prepare('UPDATE signatures SET name = ?, html = ? WHERE id = ? AND user_id = ?').run(req.body?.name || 'Signatur', req.body?.html || '', req.params.id, req.user.id);
+  res.json({ ok: true });
+});
+app.delete('/api/signatures/:id', auth, (req, res) => {
+  db.prepare('UPDATE accounts SET sig_new = NULL WHERE sig_new = ? AND user_id = ?').run(req.params.id, req.user.id);
+  db.prepare('UPDATE accounts SET sig_reply = NULL WHERE sig_reply = ? AND user_id = ?').run(req.params.id, req.user.id);
+  db.prepare('DELETE FROM signatures WHERE id = ? AND user_id = ?').run(req.params.id, req.user.id);
+  res.json({ ok: true });
+});
+// Bilder für Signaturen (Logo) werden als data-URL eingebettet – Upload liefert die data-URL zurück
+app.post('/api/signatures/image', auth, upload.single('file'), (req, res) => {
+  if (!req.file || !/^image\/(png|jpe?g|gif|webp|svg\+xml)$/.test(req.file.mimetype)) throw bad('Bitte ein Bild (PNG, JPG, GIF, WebP) hochladen.');
+  if (req.file.size > 300 * 1024) throw bad('Das Bild ist zu groß (max. 300 KB) – für Signaturen bitte verkleinern.');
+  res.json({ url: `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}` });
+});
+
+// ---------- Abwesenheitsnotiz ----------
+app.get('/api/accounts/:id/autoreply', auth, (req, res) => {
+  const a = acc(req);
+  const r = db.prepare('SELECT enabled, start_at, end_at, subject, html FROM autoreply WHERE account_id = ?').get(a.id)
+    || { enabled: 0, start_at: null, end_at: null, subject: 'Abwesenheitsnotiz', html: '' };
+  res.json({ ...r, enabled: !!r.enabled, active: isActive(r) });
+});
+app.put('/api/accounts/:id/autoreply', auth, (req, res) => {
+  const a = acc(req);
+  const { enabled, start_at, end_at, subject, html } = req.body || {};
+  if (enabled && !String(html || '').replace(/<[^>]+>/g, '').trim()) throw bad('Bitte einen Text für die Abwesenheitsnotiz eingeben.');
+  db.prepare(`INSERT INTO autoreply (account_id, enabled, start_at, end_at, subject, html, last_uid, replied) VALUES (?, ?, ?, ?, ?, ?, 0, '{}')
+    ON CONFLICT(account_id) DO UPDATE SET enabled = excluded.enabled, start_at = excluded.start_at, end_at = excluded.end_at, subject = excluded.subject, html = excluded.html,
+    last_uid = CASE WHEN autoreply.enabled = 0 AND excluded.enabled = 1 THEN 0 ELSE autoreply.last_uid END,
+    replied = CASE WHEN autoreply.enabled = 0 AND excluded.enabled = 1 THEN '{}' ELSE autoreply.replied END`)
+    .run(a.id, enabled ? 1 : 0, start_at || null, end_at || null, subject || 'Abwesenheitsnotiz', html || '');
+  res.json({ ok: true });
+});
+
+// ---------- Kalender ----------
+app.get('/api/calendars', auth, wrap(async (req, res) => res.json(await cal.listCalendars(req.user.id))));
+app.get('/api/calendar/events', auth, wrap(async (req, res) => {
+  const from = new Date(req.query.from), to = new Date(req.query.to);
+  if (isNaN(from) || isNaN(to) || to - from > 100 * 86400_000) throw bad('Ungültiger Zeitraum');
+  res.json(await cal.listEvents(req.user.id, from, to, req.query.calendars ? String(req.query.calendars).split(',') : null));
+}));
+app.post('/api/calendar/events', auth, wrap(async (req, res) => { await cal.createEvent(req.user.id, req.body.calendarId || 'local', req.body); res.json({ ok: true }); }));
+app.post('/api/calendar/events/update', auth, wrap(async (req, res) => { await cal.updateEvent(req.user.id, req.body.id, req.body); res.json({ ok: true }); }));
+app.post('/api/calendar/events/delete', auth, wrap(async (req, res) => { await cal.deleteEvent(req.user.id, req.body.id); res.json({ ok: true }); }));
+app.post('/api/calendar/import', auth, wrap(async (req, res) => {
+  const { accountId, folder, uid, calendarId } = req.body;
+  const a = imap.getAccount(accountId, req.user.id);
+  const m = await imap.getMessage(a, folder, Number(uid), { markSeen: false });
+  if (m.calendarIndex == null) throw bad('Kein Termin in dieser Nachricht gefunden.');
+  const data = await imap.getAttachment(a, folder, Number(uid), m.calendarIndex);
+  res.json(await cal.importIcs(req.user.id, calendarId || 'local', data.content.toString('utf8')));
+}));
+
+app.get('/api/caldav', auth, (req, res) => res.json(db.prepare('SELECT id, name, url, username FROM caldav WHERE user_id = ?').all(req.user.id)));
+app.post('/api/caldav', auth, wrap(async (req, res) => {
+  const { name, url, username, password } = req.body || {};
+  if (!url || !username || !password) throw bad('Adresse, Benutzername und Passwort sind Pflicht.');
+  const client = await cal.davLogin(url.trim(), username.trim(), password);
+  const n = (await client.fetchCalendars()).length;
+  db.prepare('INSERT INTO caldav (user_id, name, url, username, password_enc) VALUES (?, ?, ?, ?, ?)').run(req.user.id, name || 'CalDAV', url.trim(), username.trim(), encrypt(password));
+  res.json({ ok: true, calendars: n });
+}));
+app.delete('/api/caldav/:id', auth, (req, res) => {
+  db.prepare('DELETE FROM caldav WHERE id = ? AND user_id = ?').run(req.params.id, req.user.id);
+  cal.dropDav(Number(req.params.id));
+  res.json({ ok: true });
+});
+
+// ---------- Live-Aktualisierung (Server-Sent Events) ----------
+app.get('/api/events', auth, (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+  const accounts = db.prepare('SELECT * FROM accounts WHERE user_id = ?').all(req.user.id);
+  const ids = new Set(accounts.map((a) => a.id));
+  accounts.forEach((a) => imap.startWatcher(a));
+  const onMail = (e) => { if (ids.has(e.accountId)) res.write(`event: mail\ndata: ${JSON.stringify(e)}\n\n`); };
+  imap.events.on('mail', onMail);
+  const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+  req.on('close', () => { clearInterval(ping); imap.events.off('mail', onMail); accounts.forEach((a) => imap.releaseWatcher(a.id)); });
+});
+
+app.get('/api/health', (req, res) => res.json({ ok: true }));
+
+// ---------- Oberfläche ----------
+app.use('/fonts', express.static(path.join(ROOT, 'node_modules/@fontsource-variable/inter/files'), { maxAge: '30d' }));
+app.use(express.static(path.join(ROOT, 'public'), { index: 'index.html', maxAge: 0 }));
+app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile(path.join(ROOT, 'public/index.html')));
+
+// ---------- Fehlerbehandlung ----------
+app.use((err, req, res, next) => {
+  const status = err.status || (err.code === 'LIMIT_FILE_SIZE' ? 413 : 500);
+  if (status >= 500) console.error('[fehler]', req.method, req.path, err.detail || err.message);
+  const msg = err.code === 'LIMIT_FILE_SIZE' ? 'Anhang zu groß.' : status >= 500 && !err.status ? 'Interner Fehler – Details im Container-Log.' : err.message;
+  res.status(status).json({ error: msg });
+});
+
+app.listen(PORT, () => {
+  console.log(`MAILbutSMART läuft auf Port ${PORT}`);
+  startAutoreply();
+});

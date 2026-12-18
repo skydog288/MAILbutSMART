@@ -1,0 +1,102 @@
+# MAILbutSMART
+
+Webmail im ITbutSMART-Design, aufgebaut wie Outlook: Ordner, Nachrichtenliste, Lesebereich, Kalender.
+Selbst gehostet als Docker-Container.
+
+## Funktionen
+
+**E-Mail (IMAP/SMTP)**
+- mehrere Postfächer pro Benutzer, Hetzner-Voreinstellung (`mail.your-server.de`, IMAP 993 / SMTP 587)
+- neue Mails erscheinen sofort (IMAP IDLE), optional Desktop-Benachrichtigung
+- Ordner anlegen, umbenennen, löschen und leeren; Nachrichten per Drag & Drop verschieben
+- Suche über Betreff, Absender und Text; Filter für Ungelesen, Gekennzeichnet und Mit Anhang
+- Mehrfachauswahl (Strg/Umschalt), Rechtsklick-Menüs, Archivieren, Junk, Drucken, .eml herunterladen
+- Verfassen mit Formatierung, Bildern, Anhängen (auch per Drag & Drop), Cc/Bcc, Adressvorschlägen,
+  Wichtigkeit und Lesebestätigung; Antworten mit „AW:“ und Weiterleiten mit „WG:“ wie in Outlook
+- Entwürfe werden alle 90 Sekunden automatisch gesichert; Hinweis, wenn im Text ein Anhang erwähnt wird, aber keiner dabei ist
+- externe Bilder werden blockiert (Schutz vor Tracking), Mails laufen in einem abgeschotteten Rahmen
+
+**Signaturen**
+- beliebig viele Signaturen mit Logo, Tabellen und Farben; Vorlage im ITbutSMART-Design
+- pro Postfach eine Standard-Signatur für neue Mails und eine für Antworten
+
+**Abwesenheitsnotiz**
+- pro Postfach, optional mit Zeitraum
+- läuft im Container und funktioniert deshalb auch mit Hetzner
+- jeder Absender bekommt höchstens alle 4 Tage eine Antwort; Newsletter, Listen und noreply-Adressen werden übersprungen
+
+**Kalender (CalDAV)**
+- Ansichten Tag, Arbeitswoche, Woche und Monat; Mini-Kalender; Kalender ein- und ausblenden
+- iCloud, Nextcloud, Mailcow und jeder andere CalDAV-Server, zusätzlich ein lokaler Kalender
+- Serientermine, ganztägige Termine, Erinnerungen
+- Einladungen (.ics) aus Mails mit einem Klick übernehmen
+
+**Benutzer & Sicherheit**
+- mehrere Benutzer mit eigenem Login; Admin legt Benutzer an
+- Zwei-Faktor-Anmeldung (TOTP, z. B. Bitwarden oder Microsoft Authenticator):
+  **Pflicht für Administratoren**, für Benutzer freiwillig. Der Admin kann sie pro Benutzer verpflichtend machen.
+  Wer verpflichtet ist und noch keine 2FA hat, muss sie direkt bei der Anmeldung einrichten.
+- **LDAP / Active Directory**: Anmeldung mit dem Windows-Konto (sAMAccountName oder UPN), Benutzer werden automatisch angelegt,
+  Zugriffsgruppe und Admin-Gruppe (auch verschachtelt), deaktivierte AD-Konten werden abgewiesen. Lokale Konten funktionieren weiterhin
+- Postfach-Passwörter verschlüsselt mit AES-256-GCM, Schlüssel in `data/secret.key`
+- Schutz vor Brute-Force und CSRF
+
+## Installation (Dockhand / docker compose)
+
+1. Den Ordner auf den Docker-Host kopieren, z. B. nach `/volume1/docker/mailbutsmart`.
+2. In Dockhand einen neuen Stack aus `compose.yaml` anlegen, oder im Ordner ausführen:
+   ```bash
+   docker compose up -d --build
+   ```
+3. `http://192.168.111.48:8080` aufrufen. Beim ersten Start legst du den Administrator an.
+4. Unter **Einstellungen → Postfächer** das Hetzner-Postfach hinzufügen:
+   E-Mail-Adresse und Passwort genügen, die Server sind schon voreingestellt.
+
+Der Container hängt im macvlan-Netz `homelab` mit der IP **192.168.111.48**.
+Für den Zugriff von außen in Node64 einen Proxy-Host auf `192.168.111.48:8080` anlegen.
+Server-Sent Events (Live-Aktualisierung) brauchen keine besondere Proxy-Einstellung.
+
+## LDAP / Active Directory einrichten
+
+Unter **Einstellungen → LDAP / AD** (nur für Admins):
+1. „Vorlage Active Directory“ anklicken.
+2. Server eintragen, empfohlen `ldaps://dc01.domäne.local:636`. Bei einer eigenen Domänen-CA deren Stammzertifikat (PEM) einfügen.
+3. Ein Dienstkonto mit reinen Leserechten (Bind-DN + Passwort) und den Basis-DN eintragen.
+4. Optional eine Zugriffsgruppe (nur deren Mitglieder dürfen sich anmelden) und eine Admin-Gruppe angeben.
+5. Mit einem Benutzernamen „Testen“, dann aktivieren und speichern.
+
+Der lokale Admin aus der Ersteinrichtung bleibt immer nutzbar, auch wenn der Domänencontroller einmal nicht erreichbar ist.
+
+## Notfall: 2FA zurücksetzen
+
+Hat ein anderer Admin Zugriff, setzt er die 2FA in der Benutzerverwaltung zurück. Ist das Handy des einzigen Admins weg:
+```bash
+docker exec -it mailbutsmart node src/reset-2fa.js <benutzername>
+```
+Bei der nächsten Anmeldung wird die 2FA neu eingerichtet.
+
+## Sicherung
+
+Alles liegt in `./data`:
+- `mailbutsmart.db`: Benutzer, Postfach-Verbindungen, Signaturen, lokaler Kalender
+- `secret.key`: Schlüssel für die Passwörter. **Ohne diese Datei lassen sich die gespeicherten
+  Postfach-Passwörter nicht mehr entschlüsseln.** Sie gehört deshalb unbedingt mit ins Backup (BACKUPbutSMART).
+
+Die Mails selbst bleiben auf dem Mailserver (IMAP).
+
+## Einstellungen (Umgebungsvariablen)
+
+| Variable | Standard | Bedeutung |
+|---|---|---|
+| `PORT` | 8080 | Port im Container |
+| `TZ` | Europe/Berlin | Zeitzone für Kalender |
+| `SECRET_KEY` | – | eigener Schlüssel statt `data/secret.key` |
+| `MAX_ATTACHMENT_MB` | 25 | maximale Anhangsgröße |
+| `SESSION_DAYS` | 14 | Gültigkeit einer Anmeldung |
+| `AUTOREPLY_INTERVAL` | 120 | Prüfintervall der Abwesenheitsnotiz in Sekunden |
+
+## Tastenkürzel
+
+Strg+N Neue E-Mail · Strg+R Antworten · Strg+Umschalt+R Allen antworten · Strg+F Weiterleiten ·
+Entf Löschen · Strg+Q gelesen · Strg+U ungelesen · ↑/↓ blättern · Strg+Enter Senden · Strg+S Entwurf ·
+im Kalender: ←/→ blättern, T heute

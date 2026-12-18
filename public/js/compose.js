@@ -1,0 +1,293 @@
+// MAILbutSMART – Neue E-Mail / Antworten / Weiterleiten
+import { api, get, h, icon, state, toast, fail, esc, longDate, fmtSize, richToolbar, shrinkImage, cleanHtml, dialog, menu } from './util.js';
+
+const PREFIX_RE = /^((re|aw|antw|wg|fw|fwd|wtr)(\[\d+\])?:\s*)+/i;
+const isEmail = (s) => /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(s);
+
+function parseAddress(raw) {
+  raw = raw.trim().replace(/[;,]$/, '');
+  const m = raw.match(/^"?([^"<]*?)"?\s*<([^>]+)>$/);
+  return m ? { name: m[1].trim(), address: m[2].trim() } : { name: '', address: raw };
+}
+
+// Empfängerfeld mit "Pillen" und Vorschlägen
+function recipientField(initial = []) {
+  let list = [...initial];
+  const box = h('div', { class: 'rcpts' });
+  const input = h('input', { type: 'text', autocomplete: 'off', spellcheck: 'false' });
+  let sug = null, sugIdx = 0, sugItems = [], t;
+  const render = () => {
+    box.replaceChildren(...list.map((r, i) => h('span', { class: `pill ${isEmail(r.address) ? '' : 'invalid'}`, title: r.address },
+      r.name || r.address, h('button', { type: 'button', title: 'Entfernen', onclick: () => { list.splice(i, 1); render(); input.focus(); } }, icon('x', 'sm')))), input);
+    if (sug) box.append(sug);
+  };
+  const commit = (txt = input.value) => {
+    const parts = txt.split(/[;,\n]+/).map((s) => s.trim()).filter(Boolean);
+    for (const p of parts) { const a = parseAddress(p); if (a.address && !list.some((x) => x.address.toLowerCase() === a.address.toLowerCase())) list.push(a); }
+    input.value = ''; hideSug(); render(); input.focus();
+  };
+  const hideSug = () => { sug?.remove(); sug = null; };
+  const showSug = async () => {
+    const v = input.value.trim();
+    if (v.length < 2) return hideSug();
+    try { sugItems = await get(`/api/recipients?q=${encodeURIComponent(v)}`); } catch { sugItems = []; }
+    if (!sugItems.length || input.value.trim() !== v) return hideSug();
+    sugIdx = 0;
+    hideSug();
+    sug = h('div', { class: 'suggest' }, sugItems.map((s, i) => h('div', { class: i === 0 ? 'on' : '', onmousedown: (e) => { e.preventDefault(); pick(s); } }, h('span', {}, s.name || s.address), s.name ? h('span', { class: 'a' }, s.address) : null)));
+    box.append(sug);
+  };
+  const pick = (s) => { if (!list.some((x) => x.address.toLowerCase() === s.address.toLowerCase())) list.push({ name: s.name, address: s.address }); input.value = ''; hideSug(); render(); input.focus(); };
+  input.addEventListener('input', () => { if (/[;,]$/.test(input.value)) return commit(); clearTimeout(t); t = setTimeout(showSug, 180); });
+  input.addEventListener('keydown', (e) => {
+    if (sug && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault(); sugIdx = (sugIdx + (e.key === 'ArrowDown' ? 1 : -1) + sugItems.length) % sugItems.length;
+      [...sug.children].forEach((c, i) => c.classList.toggle('on', i === sugIdx));
+    } else if (e.key === 'Enter' || e.key === 'Tab') {
+      if (sug) { e.preventDefault(); pick(sugItems[sugIdx]); } else if (input.value.trim()) { e.preventDefault(); commit(); }
+    } else if (e.key === 'Backspace' && !input.value && list.length) { list.pop(); render(); }
+    else if (e.key === 'Escape' && sug) { e.stopPropagation(); hideSug(); }
+  });
+  input.addEventListener('blur', () => setTimeout(() => { if (input.value.trim()) commit(); hideSug(); }, 150));
+  input.addEventListener('paste', (e) => { const txt = e.clipboardData.getData('text'); if (/[;,\n]/.test(txt)) { e.preventDefault(); commit(txt); } });
+  box.addEventListener('click', (e) => { if (e.target === box) input.focus(); });
+  render();
+  return { el: box, input, get: () => { if (input.value.trim()) commit(); return list; }, set: (l) => { list = [...l]; render(); } };
+}
+
+// Bilder aus der eigenen API (Inline-Bilder der Originalnachricht) in data-URLs umwandeln
+async function inlineLocalImages(root) {
+  for (const img of root.querySelectorAll('img[src^="/api/"]')) {
+    try {
+      const blob = await (await fetch(img.getAttribute('src'), { credentials: 'same-origin' })).blob();
+      if (blob.size > 2 * 1024 * 1024) { img.remove(); continue; }
+      img.src = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); });
+    } catch { img.remove(); }
+  }
+  root.querySelectorAll('img[data-src]').forEach((img) => { if (!img.getAttribute('src')) img.setAttribute('src', img.getAttribute('data-src')); img.removeAttribute('data-src'); });
+}
+
+function quoteHeader(msg) {
+  const list = (l) => l.map((a) => (a.name ? `${esc(a.name)} &lt;${esc(a.address)}&gt;` : esc(a.address))).join('; ');
+  return `<div style="border-top:1px solid #c9d5e5;padding-top:8px;margin-top:14px;font-size:13px;color:#333">
+    <b>Von:</b> ${list(msg.from)}<br><b>Gesendet:</b> ${esc(msg.date ? longDate(msg.date) : '')}<br><b>An:</b> ${list(msg.to)}<br>${msg.cc.length ? `<b>Cc:</b> ${list(msg.cc)}<br>` : ''}<b>Betreff:</b> ${esc(msg.subject)}</div><br>`;
+}
+
+export function openCompose({ mode = 'new', accountId, msg, to = [], container, folders, onClose }) {
+  const ctl = { popped: false };
+  let dirty = false, closed = false, draftOf = mode === 'draft' ? { folder: msg.folder, uid: msg.uid } : null;
+  let files = [];               // neue Anhänge (File)
+  let fwdAtts = [];             // Original-Anhänge beim Weiterleiten
+  const account = () => state.accounts.find((a) => a.id === Number(fromSel.value));
+
+  // ---------- Felder ----------
+  const fromSel = h('select', { class: 'plain' }, state.accounts.map((a) => h('option', { value: a.id, selected: a.id === accountId }, `${a.sender_name || a.name} <${a.email}>`)));
+  let toInit = to, ccInit = [], subj = '';
+  const own = new Set(state.accounts.map((a) => a.email.toLowerCase()));
+  if (msg && (mode === 'reply' || mode === 'replyAll')) {
+    toInit = msg.replyTo.length ? msg.replyTo : msg.from;
+    if (mode === 'replyAll') {
+      const seen = new Set(toInit.map((a) => a.address.toLowerCase()));
+      ccInit = [...msg.to, ...msg.cc].filter((a) => { const k = a.address.toLowerCase(); if (own.has(k) || seen.has(k)) return false; seen.add(k); return true; });
+    }
+    toInit = toInit.filter((a) => !own.has(a.address.toLowerCase()) || toInit.length === 1);
+    subj = `AW: ${(msg.subject || '').replace(PREFIX_RE, '')}`;
+  } else if (msg && mode === 'forward') {
+    subj = `WG: ${(msg.subject || '').replace(PREFIX_RE, '')}`;
+    fwdAtts = msg.attachments.map((a) => ({ ...a, keep: true }));
+  } else if (msg && mode === 'draft') {
+    toInit = msg.to; ccInit = msg.cc; subj = msg.subject;
+  }
+  const toF = recipientField(toInit), ccF = recipientField(ccInit), bccF = recipientField([]);
+  const ccRow = h('div', { class: `cf ${ccInit.length ? '' : 'hidden'}` }, h('span', { class: 'lbl' }, 'Cc'), ccF.el);
+  const bccRow = h('div', { class: 'cf hidden' }, h('span', { class: 'lbl' }, 'Bcc'), bccF.el);
+  const subject = h('input', { class: 'plain', placeholder: 'Betreff hinzufügen', value: subj });
+  const editor = h('div', { class: 'editor', contenteditable: 'true', 'data-ph': 'Nachricht verfassen …', spellcheck: 'true' });
+  let priority = 'normal', readReceipt = false;
+
+  // ---------- Signatur ----------
+  const sigFor = (acc) => {
+    const id = mode === 'new' ? acc?.sig_new : (mode === 'draft' ? null : acc?.sig_reply);
+    return state.signatures.find((s) => s.id === id);
+  };
+  const sigBlock = () => editor.querySelector('.sig-block');
+  const setSignature = (sig) => {
+    let b = sigBlock();
+    if (!sig) { b?.remove(); return; }
+    if (!b) {
+      b = h('div', { class: 'sig-block' });
+      const quote = editor.querySelector('.mbs-quote');
+      if (quote) editor.insertBefore(b, quote); else editor.append(b);
+    }
+    b.innerHTML = `<br>${cleanHtml(sig.html)}`;
+  };
+
+  // ---------- Inhalt vorbereiten ----------
+  const prepare = async () => {
+    if (msg && mode === 'draft') {
+      editor.innerHTML = msg.html.replace(/^<div[^>]*>([\s\S]*)<\/div>$/, '$1');
+      await inlineLocalImages(editor);
+    } else if (msg) {
+      editor.innerHTML = '<div><br></div><div><br></div>';
+      const q = h('div', { class: 'mbs-quote' });
+      q.innerHTML = quoteHeader(msg) + (mode === 'forward' ? msg.html : `<blockquote style="margin:0;padding-left:12px;border-left:3px solid #c9d5e5">${msg.html}</blockquote>`);
+      await inlineLocalImages(q);
+      editor.append(q);
+    } else editor.innerHTML = '<div><br></div>';
+    setSignature(sigFor(account()));
+    dirty = false;
+    renderAtts();
+    // Cursor an den Anfang
+    const r = document.createRange(); r.setStart(editor.firstChild || editor, 0); r.collapse(true);
+    if (mode === 'new' && !toInit.length) toF.input.focus();
+    else { editor.focus(); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
+  };
+
+  fromSel.addEventListener('change', () => { setSignature(sigFor(account())); dirty = true; });
+  [subject, editor].forEach((el) => el.addEventListener('input', () => { dirty = true; }));
+
+  // Einfügen: Bilder als Inline-Bild, HTML bereinigt
+  editor.addEventListener('paste', async (e) => {
+    const items = [...(e.clipboardData?.items || [])];
+    const img = items.find((i) => i.type.startsWith('image/'));
+    if (img) { e.preventDefault(); const url = await shrinkImage(img.getAsFile(), 900); document.execCommand('insertHTML', false, `<img src="${url}" style="max-width:100%">`); return; }
+    const html = e.clipboardData.getData('text/html');
+    if (html) { e.preventDefault(); document.execCommand('insertHTML', false, cleanHtml(html.replace(/<!--[\s\S]*?-->/g, ''))); }
+  });
+
+  // ---------- Anhänge ----------
+  const attsEl = h('div', { class: 'compose-atts' });
+  function renderAtts() {
+    const chips = [
+      ...fwdAtts.filter((a) => a.keep).map((a) => chip(a.filename, a.size, () => { a.keep = false; renderAtts(); })),
+      ...files.map((f, i) => chip(f.name, f.size, () => { files.splice(i, 1); renderAtts(); })),
+    ];
+    attsEl.replaceChildren(...chips);
+    attsEl.classList.toggle('hidden', !chips.length);
+  }
+  function chip(name, size, remove) {
+    return h('span', { class: 'att' }, h('span', { class: 'ext' }, (name.split('.').pop() || '').slice(0, 4)),
+      h('span', { style: { minWidth: 0 } }, h('div', { class: 'fn' }, name), h('div', { class: 'sz' }, fmtSize(size))),
+      h('button', { class: 'icon-btn', title: 'Entfernen', onclick: remove }, icon('x', 'sm')));
+  }
+  const addFiles = (list) => { files.push(...list); dirty = true; renderAtts(); };
+  const fileInput = h('input', { type: 'file', multiple: true, class: 'hidden', onchange: (e) => { addFiles([...e.target.files]); e.target.value = ''; } });
+
+  // ---------- Senden / Entwurf ----------
+  const collect = () => ({
+    to: toF.get(), cc: ccF.get(), bcc: bccF.get(), subject: subject.value, html: editorHtml(),
+    priority, readReceipt, draftOf,
+    inReplyTo: msg && mode !== 'forward' && mode !== 'draft' ? msg.messageId : mode === 'draft' ? msg.inReplyTo : undefined,
+    references: msg && mode !== 'forward' && mode !== 'draft' ? [...(msg.references || []), msg.messageId].filter(Boolean) : mode === 'draft' ? msg.references : undefined,
+    replyOf: msg && (mode === 'reply' || mode === 'replyAll') ? { folder: msg.folder, uid: msg.uid } : undefined,
+    forwardOf: msg && mode === 'forward' ? { folder: msg.folder, uid: msg.uid } : undefined,
+    forwardAttachments: fwdAtts.filter((a) => a.keep).map((a) => a.index),
+  });
+  function editorHtml() {
+    const c = editor.cloneNode(true);
+    c.querySelectorAll('.sig-block, .mbs-quote').forEach((n) => n.removeAttribute('class'));
+    return c.innerHTML;
+  }
+  const formData = (data) => { const fd = new FormData(); fd.append('data', JSON.stringify(data)); files.forEach((f) => fd.append('files', f, f.name)); return fd; };
+
+  const sendBtn = h('button', { class: 'btn primary', onclick: () => send() }, icon('send'), 'Senden');
+  async function send() {
+    const data = collect();
+    const all = [...data.to, ...data.cc, ...data.bcc];
+    if (!all.length) { toast('Bitte mindestens einen Empfänger angeben.', 'error'); toF.input.focus(); return; }
+    const invalid = all.filter((r) => !isEmail(r.address));
+    if (invalid.length) { toast(`Ungültige Adresse: ${invalid[0].address}`, 'error'); return; }
+    if (!data.subject.trim() && !confirm('Die Nachricht hat keinen Betreff. Trotzdem senden?')) return;
+    const text = editor.innerText.toLowerCase();
+    if (/(anhang|anlage|angehängt|beigefügt|attached)/.test(text.split('von:')[0]) && !files.length && !data.forwardAttachments.length && !confirm('Im Text ist von einem Anhang die Rede, aber es ist keiner angehängt. Trotzdem senden?')) return;
+    sendBtn.disabled = true; sendBtn.replaceChildren(h('span', { class: 'spinner' }), 'Wird gesendet …');
+    try {
+      await api(`/api/accounts/${fromSel.value}/send`, { method: 'POST', form: formData(data) });
+      toast('Nachricht gesendet');
+      dirty = false; close(true, true);
+    } catch (e) { fail(e); sendBtn.disabled = false; sendBtn.replaceChildren(icon('send'), 'Senden'); }
+  }
+  async function saveDraft(quiet) {
+    try {
+      const r = await api(`/api/accounts/${fromSel.value}/draft`, { method: 'POST', form: formData(collect()) });
+      if (r?.uid) draftOf = { folder: r.folder, uid: r.uid }; else draftOf = null;
+      dirty = false;
+      if (!quiet) toast('Entwurf gespeichert');
+    } catch (e) { if (!quiet) fail(e); }
+  }
+  // Automatisch alle 90 Sekunden als Entwurf sichern
+  const autosave = setInterval(() => { if (dirty && !closed && (editor.innerText.trim().length > 20 || subject.value)) saveDraft(true); }, 90_000);
+
+  async function discard() {
+    if (dirty || draftOf) {
+      const ok = await new Promise((res) => {
+        const d = dialog({ title: 'Nachricht verwerfen?', body: h('div', { class: 'dialog-body' }, draftOf ? 'Der gespeicherte Entwurf wird ebenfalls gelöscht.' : 'Deine Änderungen gehen verloren.'),
+          foot: [h('button', { class: 'btn', onclick: () => { d.close(); res(false); } }, 'Abbrechen'), h('button', { class: 'btn danger solid', onclick: () => { d.close(); res(true); } }, 'Verwerfen')] });
+      });
+      if (!ok) return;
+      if (draftOf) await api(`/api/accounts/${fromSel.value}/messages/delete`, { method: 'POST', body: { folder: draftOf.folder, uids: [draftOf.uid], permanent: true } }).catch(() => {});
+    }
+    dirty = false; close(true, !!draftOf);
+  }
+
+  function close(silent, changed) {
+    if (closed) return;
+    if (silent !== true || dirty) {
+      // Beim Wegklicken nichts verlieren: still als Entwurf sichern
+      if (dirty) { saveDraft(true).then(() => toast('Als Entwurf gespeichert', 'info')); changed = true; }
+    }
+    closed = true; clearInterval(autosave); document.removeEventListener('keydown', onKey);
+    root.remove(); onClose?.(changed);
+  }
+  ctl.close = (silent) => close(silent);
+
+  const onKey = (e) => {
+    if (!root.isConnected || document.querySelector('.overlay')) return;
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); send(); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveDraft(); }
+  };
+  document.addEventListener('keydown', onKey);
+
+  // ---------- Layout ----------
+  const sigSelect = h('select', { title: 'Signatur', onchange: (e) => { setSignature(state.signatures.find((s) => String(s.id) === e.target.value)); dirty = true; } },
+    h('option', { value: '' }, 'Keine Signatur'), state.signatures.map((s) => h('option', { value: s.id, selected: s.id === sigFor(account())?.id }, s.name)));
+  const tb = richToolbar(() => editor, { full: true, onImage: async (f) => { const url = await shrinkImage(f, 900); editor.focus(); document.execCommand('insertHTML', false, `<img src="${url}" style="max-width:100%">`); } });
+  tb.append(h('span', { class: 'sep' }), h('button', { class: 'icon-btn', title: 'Datei anhängen', onclick: () => fileInput.click() }, icon('clip', 'sm')), fileInput,
+    h('span', { class: 'sep' }), icon('sign', 'sm'), sigSelect);
+
+  const popBtn = h('button', { class: 'icon-btn', title: 'In eigenem Fenster', onclick: () => {
+    ctl.popped = !ctl.popped;
+    root.classList.toggle('popout', ctl.popped);
+    (ctl.popped ? document.body : container).append(root);
+  } }, icon('popout'));
+
+  const root = h('div', { class: 'compose' },
+    h('div', { class: 'compose-bar' }, sendBtn,
+      h('button', { class: 'btn ghost', onclick: () => fileInput.click() }, icon('clip'), 'Anfügen'),
+      h('button', { class: 'btn ghost', onclick: () => saveDraft() }, icon('draft'), 'Entwurf'),
+      h('button', { class: 'btn ghost', onclick: (e) => menu(e, [
+        { label: `${priority === 'high' ? '✓ ' : ''}Wichtigkeit: hoch`, icon: 'alert', fn: () => { priority = priority === 'high' ? 'normal' : 'high'; toast(priority === 'high' ? 'Wichtigkeit: hoch' : 'Wichtigkeit: normal', 'info'); } },
+        { label: `${readReceipt ? '✓ ' : ''}Lesebestätigung anfordern`, icon: 'check', fn: () => { readReceipt = !readReceipt; toast(readReceipt ? 'Lesebestätigung wird angefordert' : 'Keine Lesebestätigung', 'info'); } },
+      ]) }, icon('sliders'), 'Optionen'),
+      h('span', { class: 'spacer' }), popBtn,
+      h('button', { class: 'icon-btn', title: 'Verwerfen', onclick: discard }, icon('trash')),
+      h('button', { class: 'icon-btn', title: 'Schließen (als Entwurf sichern)', onclick: () => close() }, icon('x'))),
+    h('div', { class: 'compose-fields' },
+      state.accounts.length > 1 ? h('div', { class: 'cf' }, h('span', { class: 'lbl' }, 'Von'), fromSel) : h('div', { class: 'hidden' }, fromSel),
+      h('div', { class: 'cf' }, h('span', { class: 'lbl' }, 'An'), toF.el,
+        h('span', { class: 'lbl link', style: { width: 'auto' }, onclick: () => { ccRow.classList.toggle('hidden'); ccF.input.focus(); } }, 'Cc'),
+        h('span', { class: 'lbl link', style: { width: 'auto' }, onclick: () => { bccRow.classList.toggle('hidden'); bccF.input.focus(); } }, 'Bcc')),
+      ccRow, bccRow,
+      h('div', { class: 'cf' }, h('span', { class: 'lbl' }, 'Betreff'), subject)),
+    attsEl, tb, h('div', { class: 'editor-wrap' }, editor));
+
+  // Dateien per Drag & Drop anhängen
+  let dz = null;
+  root.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); if (!dz) { dz = h('div', { class: 'dropzone' }, 'Dateien hier ablegen zum Anhängen'); root.append(dz); } } });
+  root.addEventListener('dragleave', (e) => { if (e.target === root || !root.contains(e.relatedTarget)) { dz?.remove(); dz = null; } });
+  root.addEventListener('drop', (e) => { if (e.dataTransfer.files.length) { e.preventDefault(); addFiles([...e.dataTransfer.files]); } dz?.remove(); dz = null; });
+
+  container.append(root);
+  prepare();
+  return ctl;
+}

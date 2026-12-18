@@ -1,0 +1,30 @@
+{
+  "name": "mailbutsmart",
+  "version": "1.0.0",
+  "description": "Webmail im ITbutSMART-Design (IMAP, SMTP, CalDAV)",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "@fontsource-variable/inter": "^5.3.2",
+    "bcryptjs": "^3.0.3",
+    "better-sqlite3": "^13.2.0",
+    "express": "^5.3.0",
+    "ical.js": "^2.2.1",
+    "imapflow": "^2.15.0",
+    "ldapts": "^9.3.6",
+    "mailparser": "^3.15.5",
+    "multer": "^2.5.0",
+    "nodemailer": "^10.6.7",
+    "otplib": "^13.6.0",
+    "qrcode": "^1.5.4",
+    "sanitize-html": "^2.19.0",
+    "tsdav": "^2.5.2"
+  },
+  "devDependencies": {
+    "ldapjs": "^3.0.7",
+    "smtp-server": "^3.22.0"
+  },
+  "type": "module"
+}

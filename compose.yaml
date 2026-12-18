@@ -1,0 +1,22 @@
+# MAILbutSMART – Stack für Dockhand / docker compose
+services:
+  mailbutsmart:
+    build: .
+    image: mailbutsmart:latest
+    container_name: mailbutsmart
+    restart: unless-stopped
+    environment:
+      TZ: Europe/Berlin
+      # Optional: eigener Schlüssel für die Passwort-Verschlüsselung (sonst wird /data/secret.key erzeugt)
+      # SECRET_KEY: "langer-zufaelliger-text"
+      MAX_ATTACHMENT_MB: 25
+    volumes:
+      - ./data:/data
+    networks:
+      default:
+      homelab:
+        ipv4_address: 192.168.111.48
+
+networks:
+  homelab:
+    external: true
