@@ -258,7 +258,7 @@ export function textToHtml(t) {
   return escapeHtml(t || '').replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>').replace(/\n/g, '<br>');
 }
 
-export async function getMessage(account, folder, uid, { markSeen = true } = {}) {
+export async function getMessage(account, folder, uid, { markSeen = true, remote = false } = {}) {
   const raw = await withMailbox(account, folder, async (client) => {
     const m = await client.fetchOne(String(uid), { uid: true, source: true, flags: true, internalDate: true }, { uid: true });
     if (!m) { const e = new Error('Nachricht nicht gefunden'); e.status = 404; throw e; }
@@ -277,7 +277,13 @@ export async function getMessage(account, folder, uid, { markSeen = true } = {})
   for (const a of attachments) if (a.cid) html = html.split(`cid:${a.cid}`).join(base + a.index);
   // Externe Bilder blockieren (Datenschutz / Tracking-Pixel)
   let remoteImages = 0;
-  html = html.replace(/<img([^>]*?)\ssrc=("|')(https?:[^"']+)\2/gi, (_, pre, q, src) => { remoteImages++; return `<img${pre} data-src=${q}${src}${q} src=""`; });
+  if (!remote) {
+    html = html.replace(/<img([^>]*?)\ssrc=("|')(https?:[^"']+)\2/gi, (_, pre, q) => { remoteImages++; return `<img${pre} src=""`; });
+    // auch Hintergrundbilder, @import und srcset sperren – sonst lädt das Tracking trotzdem
+    html = html.replace(/url\(\s*(['"]?)\s*(https?:|\/\/)[^)]*\)/gi, () => { remoteImages++; return 'none'; });
+    html = html.replace(/@import\s+[^;]+;?/gi, () => { remoteImages++; return ''; });
+    html = html.replace(/\s(srcset|background)=("|')[^"']*\2/gi, (m, a, q) => { remoteImages++; return ''; });
+  }
   const h = (k) => p.headers.get(k);
   return {
     uid, folder,
@@ -330,7 +336,7 @@ export async function moveMessages(account, folder, uids, target) {
 }
 
 export async function deleteMessages(account, folder, uids, { permanent = false } = {}) {
-  const trash = await specialFolder(account, '\\Trash');
+  const trash = permanent ? null : await ensureSpecialFolder(account, '\\Trash', 'Trash');
   if (!permanent && trash && trash !== folder) return moveMessages(account, folder, uids, trash);
   await withMailbox(account, folder, (c) => c.messageDelete(uids.join(','), { uid: true }));
 }

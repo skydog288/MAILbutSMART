@@ -291,7 +291,7 @@ export class MailView {
     this.reader.className = 'reader';
     this.reader.replaceChildren(h('div', { class: 'loading-row' }, h('span', { class: 'spinner' })));
     try {
-      const msg = await get(`/api/accounts/${this.accountId}/message?${q({ folder: this.folder, uid })}`);
+      const msg = await get(`/api/accounts/${this.accountId}/message?${q({ folder: this.folder, uid, images: state.me.settings.loadImages ? 1 : '' })}`);
       if (token !== this.readToken) return;
       msg.accountId = this.accountId;
       this.current = msg;
@@ -309,7 +309,15 @@ export class MailView {
     if (f) { f.unseen = Math.max(0, f.unseen + n); this.renderNav(); }
   }
 
-  renderReader(msg, showImages = !!state.me.settings.loadImages) {
+  async showImages(msg) {
+    try {
+      const full = await get(`/api/accounts/${msg.accountId}/message?${q({ folder: msg.folder, uid: msg.uid, peek: 1, images: 1 })}`);
+      full.accountId = msg.accountId; full.remoteImages = 0;
+      this.current = full; this.renderReader(full);
+    } catch (e) { fail(e); }
+  }
+
+  renderReader(msg) {
     const from = msg.from[0] || { name: '', address: '' };
     const fmtList = (l) => l.map((a) => a.name ? `${a.name} <${a.address}>` : a.address).join('; ');
     const parts = [h('h1', {}, msg.subject || '(Kein Betreff)')];
@@ -322,8 +330,8 @@ export class MailView {
     ));
     if (msg.calendar) parts.push(h('div', { class: 'banner accent' }, icon('calendar'), 'Diese Nachricht enthält einen Termin.',
       h('button', { class: 'btn primary', onclick: (e) => this.importInvite(e, msg) }, 'In Kalender übernehmen')));
-    if (msg.remoteImages && !showImages) parts.push(h('div', { class: 'banner' }, icon('shield'), `Externe Bilder wurden zum Schutz deiner Privatsphäre blockiert.`,
-      h('button', { class: 'btn', onclick: () => this.renderReader(msg, true) }, 'Bilder anzeigen')));
+    if (msg.remoteImages) parts.push(h('div', { class: 'banner' }, icon('shield'), `Externe Inhalte wurden zum Schutz deiner Privatsphäre blockiert.`,
+      h('button', { class: 'btn', onclick: () => this.showImages(msg) }, 'Bilder anzeigen')));
     if (msg.attachments.length) {
       const base = `/api/accounts/${msg.accountId}/message/attachment?${q({ folder: msg.folder, uid: msg.uid })}`;
       parts.push(h('div', { class: 'atts' }, msg.attachments.map((a) => {
@@ -333,8 +341,7 @@ export class MailView {
           h('span', { class: 'icon-btn', title: 'Herunterladen', onclick: (e) => { e.preventDefault(); e.stopPropagation(); location.href = `${base}&index=${a.index}&download=1`; } }, icon('download', 'sm')));
       })));
     }
-    let html = msg.html;
-    if (showImages) html = html.replace(/<img([^>]*?)\sdata-src=("|')([^"']+)\2([^>]*?)\ssrc=""/gi, '<img$1 src=$2$3$2$4');
+    const html = msg.html;
     const frame = h('iframe', { sandbox: 'allow-same-origin allow-popups allow-popups-to-escape-sandbox', title: 'Nachricht', referrerpolicy: 'no-referrer' });
     frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><base target="_blank"><style>
       html,body{margin:0;padding:0;background:#fff;color:#1a1a1a;font:14px/1.55 Inter,'Segoe UI',Arial,sans-serif;word-wrap:break-word;overflow-wrap:anywhere}
@@ -432,8 +439,11 @@ export class MailView {
   }
 
   moveMenu(e, uids) {
-    const list = this.folderList().filter((f) => !f.noselect && f.path !== this.folder);
-    menu(e, [{ head: 'Verschieben nach' }, ...list.map((f) => ({ label: f.label, icon: FOLDER_ICON[f.special] || 'folder', fn: () => this.moveTo(f.path, uids) })),
+    const all = this.folderList();
+    const ns = all.some((f) => f.path.toUpperCase().startsWith('INBOX' + (f.delimiter || '.')));
+    const depth = (f) => { let d = 0, p = f.parent; while (p) { if (!(ns && p.toUpperCase() === 'INBOX')) d++; p = all.find((x) => x.path === p)?.parent; } return d; };
+    const list = all.filter((f) => !f.noselect && f.path !== this.folder);
+    menu(e, [{ head: 'Verschieben nach' }, ...list.map((f) => ({ label: f.label, indent: depth(f), icon: FOLDER_ICON[f.special] || 'folder', fn: () => this.moveTo(f.path, uids) })),
       '-', { label: 'Neuer Ordner …', icon: 'plus', fn: async () => {
         const name = await promptBox('Neuer Ordner', 'Name des Ordners'); if (!name) return;
         try { const r = await post(`/api/accounts/${this.accountId}/folders`, { parent: '', name }); await this.moveTo(r.path, uids); await this.loadFolders(this.accountId); this.renderNav(); } catch (err) { fail(err); }
@@ -501,9 +511,13 @@ export class MailView {
     if (!state.accounts.length) return toast('Bitte zuerst ein Postfach einrichten.', 'error');
     this.openComposer({ mode: 'new', accountId: this.accountId || state.accounts[0].id, to });
   }
-  reply(mode) {
+  async reply(mode) {
     if (!this.current) return;
-    this.openComposer({ mode, accountId: this.accountId, msg: this.current });
+    let msg = this.current;
+    if (msg.remoteImages) {
+      try { msg = await get(`/api/accounts/${this.accountId}/message?${q({ folder: msg.folder, uid: msg.uid, peek: 1, images: 1 })}`); msg.accountId = this.accountId; } catch { /* dann ohne Bilder */ }
+    }
+    this.openComposer({ mode, accountId: this.accountId, msg });
   }
   async editDraft(uid) {
     try {

@@ -206,16 +206,23 @@ export function menu(anchorOrEvent, items) {
 // ---------- Dialoge ----------
 export function dialog({ title, body, foot, wide = false, onClose }) {
   const ov = h('div', { class: 'overlay' });
-  const close = () => { ov.remove(); document.removeEventListener('keydown', onKey); onClose?.(); };
+  let closed = false;
+  const close = () => {
+    if (closed) return; closed = true;
+    ov.remove(); document.removeEventListener('keydown', onKey);
+    try { onClose?.(); } catch (e) { console.error(e); }
+  };
   const onKey = (e) => { if (e.key === 'Escape' && !document.querySelector('.menu') && [...document.querySelectorAll('.overlay')].pop() === ov) { e.stopImmediatePropagation(); close(); } };
   document.addEventListener('keydown', onKey);
   const d = h('div', { class: `dialog ${wide ? 'wide' : ''}` },
-    h('div', { class: 'dialog-head' }, h('h3', {}, title), h('button', { class: 'icon-btn', onclick: close, title: 'Schließen' }, icon('x'))),
+    h('div', { class: 'dialog-head' }, h('h3', {}, title), h('button', { type: 'button', class: 'icon-btn close-x', onclick: (e) => { e.stopPropagation(); close(); }, title: 'Schließen (Esc)' }, icon('x'))),
     body, foot ? h('div', { class: 'dialog-foot' }, foot) : null);
   ov.append(d);
-  ov.addEventListener('mousedown', (e) => { if (e.target === ov) close(); });
+  let downOnOverlay = false;
+  ov.addEventListener('mousedown', (e) => { downOnOverlay = e.target === ov; });
+  ov.addEventListener('click', (e) => { if (e.target === ov && downOnOverlay) close(); downOnOverlay = false; });
   document.body.append(ov);
-  return { close, el: d };
+  return { close, el: d, get open() { return !closed; } };
 }
 export function confirmBox(text, { ok = 'OK', danger = false, title = 'Bitte bestätigen' } = {}) {
   return new Promise((resolve) => {

@@ -1,5 +1,5 @@
 // MAILbutSMART – Neue E-Mail / Antworten / Weiterleiten
-import { api, get, h, icon, state, toast, fail, esc, longDate, fmtSize, richToolbar, shrinkImage, cleanHtml, dialog, menu } from './util.js';
+import { api, get, h, icon, state, toast, fail, esc, longDate, fmtSize, richToolbar, shrinkImage, cleanHtml, dialog, menu, confirmBox } from './util.js';
 
 const PREFIX_RE = /^((re|aw|antw|wg|fw|fwd|wtr)(\[\d+\])?:\s*)+/i;
 const isEmail = (s) => /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(s);
@@ -197,9 +197,10 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
     if (!all.length) { toast('Bitte mindestens einen Empfänger angeben.', 'error'); toF.input.focus(); return; }
     const invalid = all.filter((r) => !isEmail(r.address));
     if (invalid.length) { toast(`Ungültige Adresse: ${invalid[0].address}`, 'error'); return; }
-    if (!data.subject.trim() && !confirm('Die Nachricht hat keinen Betreff. Trotzdem senden?')) return;
-    const text = editor.innerText.toLowerCase();
-    if (/(anhang|anlage|angehängt|beigefügt|attached)/.test(text.split('von:')[0]) && !files.length && !data.forwardAttachments.length && !confirm('Im Text ist von einem Anhang die Rede, aber es ist keiner angehängt. Trotzdem senden?')) return;
+    if (!data.subject.trim() && !await confirmBox('Die Nachricht hat keinen Betreff. Trotzdem senden?', { ok: 'Trotzdem senden', title: 'Kein Betreff' })) return;
+    const ownEl = editor.cloneNode(true); ownEl.querySelectorAll('.mbs-quote, .sig-block').forEach((n) => n.remove());
+    const own = ownEl.textContent.toLowerCase();
+    if (/(anhang|anlage|angehängt|beigefügt|attached)/.test(own) && !files.length && !data.forwardAttachments.length && !await confirmBox('Im Text ist von einem Anhang die Rede, aber es ist keiner angehängt. Trotzdem senden?', { ok: 'Trotzdem senden', title: 'Anhang vergessen?' })) return;
     sendBtn.disabled = true; sendBtn.replaceChildren(h('span', { class: 'spinner' }), 'Wird gesendet …');
     try {
       await api(`/api/accounts/${fromSel.value}/send`, { method: 'POST', form: formData(data) });

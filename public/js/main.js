@@ -147,6 +147,7 @@ async function startApp() {
 // Live-Aktualisierung neuer Mails
 function connectEvents() {
   let es, retry = 2000;
+  window.addEventListener('mbs:accounts-changed', () => { clearTimeout(window.__mbsRe); window.__mbsRe = setTimeout(() => { es?.close(); open(); }, 1500); });
   const open = () => {
     es = new EventSource('/api/events');
     es.addEventListener('mail', (e) => {

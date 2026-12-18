@@ -83,7 +83,7 @@ const PAGES = {
     render();
     fill(sec, ...head('Postfächer', 'Deine E-Mail-Konten (IMAP & SMTP). Passwörter werden verschlüsselt gespeichert.'),
       list, h('div', { style: { marginTop: '14px' } }, h('button', { class: 'btn primary', onclick: () => accountDialog(null, () => PAGES.accounts(sec)) }, icon('plus'), 'Postfach hinzufügen')));
-    if (opts.addAccount) accountDialog(null, () => PAGES.accounts(sec));
+    if (opts.addAccount && sec.isConnected) accountDialog(null, () => PAGES.accounts(sec));
   },
 
   // ---------- Signaturen ----------

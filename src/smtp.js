@@ -1,5 +1,6 @@
 // MAILbutSMART – Versand über SMTP, Ablage in "Gesendet" / "Entwürfe"
 import nodemailer from 'nodemailer';
+import crypto from 'node:crypto';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import { decrypt, db } from './db.js';
 import { appendMessage, ensureSpecialFolder, setFlags, getAttachment, friendlyError } from './imap.js';
@@ -58,17 +59,21 @@ export async function buildMail(account, data, files = []) {
   return mail;
 }
 
-function compile(mail) {
+// keepBcc nur für die Ablage in „Gesendet“ – die versendete Fassung darf keinen Bcc-Header enthalten
+function compile(mail, keepBcc = false) {
   return new Promise((resolve, reject) => {
-    const c = new MailComposer({ ...mail, keepBcc: true }).compile();
-    c.keepBcc = true;
+    const c = new MailComposer(mail).compile();
+    c.keepBcc = keepBcc;
     c.build((err, msg) => (err ? reject(err) : resolve(msg)));
   });
 }
 
 export async function sendMail(account, data, files) {
   const mail = await buildMail(account, data, files);
-  const raw = await compile(mail);
+  mail.messageId = `<${crypto.randomUUID()}@${account.email.split('@')[1] || 'mailbutsmart'}>`;
+  mail.date = new Date();
+  const raw = await compile(mail);            // ohne Bcc – geht an die Empfänger
+  const rawSent = await compile(mail, true);  // mit Bcc – nur für „Gesendete Elemente“
   const t = nodemailer.createTransport(smtpConfig(account));
   try {
     await t.sendMail({ envelope: { from: account.email, to: [...fmt(data.to), ...fmt(data.cc), ...fmt(data.bcc)].map((r) => r.address || r) }, raw });
@@ -77,7 +82,7 @@ export async function sendMail(account, data, files) {
   // Kopie in "Gesendete Elemente"
   try {
     const sent = await ensureSpecialFolder(account, '\\Sent', 'Sent');
-    await appendMessage(account, sent, raw, ['\\Seen']);
+    await appendMessage(account, sent, rawSent, ['\\Seen']);
   } catch (e) { console.warn('[smtp] Ablage in Gesendet fehlgeschlagen:', e.message); }
 
   // Originalnachricht als beantwortet markieren
@@ -92,7 +97,7 @@ export async function sendMail(account, data, files) {
 
 export async function saveDraft(account, data, files) {
   const mail = await buildMail(account, data, files);
-  const raw = await compile(mail);
+  const raw = await compile(mail, true);
   const drafts = await ensureSpecialFolder(account, '\\Drafts', 'Drafts');
   const r = await appendMessage(account, drafts, raw, ['\\Seen', '\\Draft']);
   if (data.draftOf) {

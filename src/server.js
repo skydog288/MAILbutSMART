@@ -20,7 +20,7 @@ const PORT = Number(process.env.PORT || 8080);
 const SESSION_DAYS = Number(process.env.SESSION_DAYS || 14);
 
 const app = express();
-app.set('trust proxy', true);
+app.set('trust proxy', process.env.TRUST_PROXY || 'loopback, linklocal, uniquelocal');
 app.disable('x-powered-by');
 app.use(express.json({ limit: '30mb' }));
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: Number(process.env.MAX_ATTACHMENT_MB || 25) * 1024 * 1024 } });
@@ -75,8 +75,14 @@ const admin = (req, res, next) => (req.user.is_admin ? next() : res.status(403).
 
 // ---------- Ersteinrichtung & Anmeldung ----------
 const attempts = new Map();
+const usedCodes = new Map(); // Schutz gegen erneute Verwendung eines TOTP-Codes
+setInterval(() => { const now = Date.now(); for (const [k, v] of attempts) if (!v.some((t) => now - t < 15 * 60_000)) attempts.delete(k); }, 10 * 60_000).unref();
 function throttle(key) {
+  const ipKey = `ip|${key.split('|')[0]}`;
   const now = Date.now();
+  const ip = (attempts.get(ipKey) || []).filter((t) => now - t < 15 * 60_000);
+  if (ip.length >= 40) throw bad('Zu viele Anmeldeversuche von dieser Adresse – bitte 15 Minuten warten.', 429);
+  ip.push(now); attempts.set(ipKey, ip);
   const a = (attempts.get(key) || []).filter((t) => now - t < 15 * 60_000);
   if (a.length >= 10) throw bad('Zu viele Anmeldeversuche – bitte 15 Minuten warten.', 429);
   a.push(now); attempts.set(key, a);
@@ -120,8 +126,11 @@ app.post('/api/login', wrap(async (req, res) => {
   }
   if (u.totp_secret) {
     if (!totp) return res.json({ needTotp: true });
-    const ok = (await otp.verify({ secret: decrypt(u.totp_secret), token: String(totp).replace(/\s/g, ''), epochTolerance: 30 }))?.valid;
+    const code = String(totp).replace(/\s/g, '');
+    const ok = (await otp.verify({ secret: decrypt(u.totp_secret), token: code, epochTolerance: 30 }))?.valid;
     if (!ok) throw bad('Der Bestätigungscode ist ungültig.', 401);
+    if (usedCodes.get(u.id) === code) throw bad('Dieser Code wurde gerade schon verwendet – bitte den nächsten abwarten.', 401);
+    usedCodes.set(u.id, code); setTimeout(() => { if (usedCodes.get(u.id) === code) usedCodes.delete(u.id); }, 120_000).unref();
   }
   attempts.delete(`${req.ip}|${username.toLowerCase()}`);
   db.prepare("UPDATE users SET last_login = datetime('now') WHERE id = ?").run(u.id);
@@ -318,14 +327,15 @@ app.get('/api/accounts/:id/messages', auth, wrap(async (req, res) => {
 }));
 app.get('/api/accounts/:id/message', auth, wrap(async (req, res) => {
   const s = userSettings(req.user);
-  res.json(await imap.getMessage(acc(req), req.query.folder, Number(req.query.uid), { markSeen: req.query.peek !== '1' && s.markRead !== 'never' }));
+  res.json(await imap.getMessage(acc(req), req.query.folder, Number(req.query.uid), { markSeen: req.query.peek !== '1' && s.markRead !== 'never', remote: req.query.images === '1' }));
 }));
 app.get('/api/accounts/:id/message/attachment', auth, wrap(async (req, res) => {
   const a = await imap.getAttachment(acc(req), req.query.folder, Number(req.query.uid), Number(req.query.index));
   const safeInline = /^image\/(png|jpe?g|gif|webp)$|^application\/pdf$|^text\/plain$/i.test(a.contentType);
   res.setHeader('Content-Type', safeInline ? a.contentType : 'application/octet-stream');
   res.setHeader('Content-Disposition', `${req.query.download === '1' || !safeInline ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(a.filename || 'anhang')}`);
-  res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox");
+  // PDFs brauchen den Browser-Viewer – der funktioniert nicht in einer Sandbox-CSP
+  res.setHeader('Content-Security-Policy', /pdf/i.test(a.contentType) ? "default-src 'none'; object-src 'self'; plugin-types application/pdf" : "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox");
   res.send(a.content);
 }));
 app.get('/api/accounts/:id/message/source', auth, wrap(async (req, res) => {
