@@ -77,7 +77,7 @@ Bei der nächsten Anmeldung wird die 2FA neu eingerichtet.
 
 ## Sicherung
 
-Alles liegt in `./data`:
+Alles liegt im Docker-Volume `mailbutsmart-data` (im Container unter `/data`):
 - `mailbutsmart.db`: Benutzer, Postfach-Verbindungen, Signaturen, lokaler Kalender
 - `secret.key`: Schlüssel für die Passwörter. **Ohne diese Datei lassen sich die gespeicherten
   Postfach-Passwörter nicht mehr entschlüsseln.** Sie gehört deshalb unbedingt mit ins Backup (BACKUPbutSMART).

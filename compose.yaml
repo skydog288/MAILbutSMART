@@ -11,11 +11,15 @@ services:
       # SECRET_KEY: "langer-zufaelliger-text"
       MAX_ATTACHMENT_MB: 25
     volumes:
-      - ./data:/data
+      - mailbutsmart-data:/data
     networks:
       default:
       homelab:
         ipv4_address: 192.168.111.48
+
+volumes:
+  mailbutsmart-data:
+    name: mailbutsmart-data
 
 networks:
   homelab:
