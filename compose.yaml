@@ -9,7 +9,7 @@ services:
       TZ: Europe/Berlin
       MAX_ATTACHMENT_MB: 25
       # IP des Reverse Proxys (Node64) – nur er darf die echte Client-IP weitergeben
-      # TRUST_PROXY: "192.168.111.x"
+      TRUST_PROXY: "loopback, 192.168.111.15"
       # Abmeldung nach Inaktivität (Stunden) und feste Obergrenze einer Anmeldung (Tage)
       SESSION_IDLE_HOURS: 12
       SESSION_DAYS: 14
