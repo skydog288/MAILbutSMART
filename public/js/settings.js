@@ -308,6 +308,11 @@ PAGES.ldap = async (sec) => {
   const save = async () => {
     try { await put('/api/admin/ldap', data()); toast(f.enabled.checked ? 'LDAP-Anmeldung gespeichert und aktiv' : 'Gespeichert (LDAP ausgeschaltet)'); PAGES.ldap(sec); } catch (e) { fail(e); }
   };
+  // Warnung, sobald die Zertifikatsprüfung ausgeschaltet ist
+  const tlsWarn = h('div', { class: 'small', style: { color: 'var(--danger)', fontWeight: 600 } },
+    'Achtung: Ohne Zertifikatsprüfung kann jemand im Netz die Verbindung abfangen und Passwörter mitlesen. Besser das CA-Zertifikat der Domäne hinterlegen.');
+  const updTlsWarn = () => { tlsWarn.style.display = f.rejectUnauthorized.checked ? 'none' : ''; };
+  f.rejectUnauthorized.addEventListener('change', updTlsWarn); updTlsWarn();
   const section = (title, ...kids) => h('div', { class: 'card stack' }, h('div', { class: 't' }, title), ...kids);
   fill(sec, ...head('LDAP / Active Directory', 'Benutzer melden sich mit ihrem Windows-Konto an. Beim ersten Login wird der Benutzer automatisch angelegt. Lokale Konten (wie dein Admin) funktionieren weiterhin.'),
     h('div', { class: 'stack', style: { maxWidth: '760px' } },
@@ -316,6 +321,7 @@ PAGES.ldap = async (sec) => {
       section('Server',
         h('label', { class: 'field' }, 'Adresse (ldaps://server:636 oder ldap://server:389)', f.url),
         h('div', { class: 'row', style: { gap: '22px', flexWrap: 'wrap' } }, h('label', { class: 'check' }, f.startTls, 'StartTLS (bei ldap://)'), h('label', { class: 'check' }, f.rejectUnauthorized, 'Zertifikat prüfen (empfohlen)')),
+        tlsWarn,
         h('label', { class: 'field' }, 'CA-Zertifikat (PEM)', f.caCert)),
       section('Dienstkonto & Suche',
         h('div', { class: 'grid2' }, h('label', { class: 'field' }, 'Bind-DN (Dienstkonto, nur Leserechte)', f.bindDn), h('label', { class: 'field' }, 'Passwort', f.bindPassword)),

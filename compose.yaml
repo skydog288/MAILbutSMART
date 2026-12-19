@@ -7,9 +7,16 @@ services:
     restart: unless-stopped
     environment:
       TZ: Europe/Berlin
-      # Optional: eigener Schlüssel für die Passwort-Verschlüsselung (sonst wird /data/secret.key erzeugt)
-      # SECRET_KEY: "langer-zufaelliger-text"
       MAX_ATTACHMENT_MB: 25
+      # IP des Reverse Proxys (Node64) – nur er darf die echte Client-IP weitergeben
+      # TRUST_PROXY: "192.168.111.x"
+      # Abmeldung nach Inaktivität (Stunden) und feste Obergrenze einer Anmeldung (Tage)
+      SESSION_IDLE_HOURS: 12
+      SESSION_DAYS: 14
+      # Optional: Schlüssel als Docker-Secret statt /data/secret.key (siehe README, „Schlüssel auslagern“)
+      # SECRET_KEY_FILE: /run/secrets/mailbutsmart_key
+    # secrets:
+    #   - mailbutsmart_key
     volumes:
       - mailbutsmart-data:/data
     networks:
@@ -24,3 +31,7 @@ volumes:
 networks:
   homelab:
     external: true
+
+# secrets:
+#   mailbutsmart_key:
+#     file: /volume1/docker/secrets/mailbutsmart.key

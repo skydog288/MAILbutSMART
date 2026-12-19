@@ -40,6 +40,7 @@ export function saveConfig(input) {
   if (next.enabled && (!next.url || !next.baseDn)) throw Object.assign(new Error('Server-Adresse und Basis-DN sind Pflicht.'), { status: 400 });
   if (next.userFilter && !next.userFilter.includes('{{username}}')) throw Object.assign(new Error('Der Benutzerfilter muss {{username}} enthalten.'), { status: 400 });
   db.prepare("INSERT INTO config (key, value) VALUES ('ldap', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(next));
+  if (next.enabled && next.rejectUnauthorized === false) console.warn('[sicherheit] LDAP: Zertifikatsprüfung ist ausgeschaltet – Verbindung zum Domänencontroller ist nicht gegen Abhören geschützt.');
   return next;
 }
 
@@ -124,6 +125,27 @@ export async function authenticate(username, password) {
       adminManaged: !!c.adminGroup,
     };
   } finally { await client.unbind().catch(() => {}); }
+}
+
+// Laufende Sitzung prüfen: Gibt es das Konto noch, ist es aktiv und in der Zugriffsgruppe?
+// Ergebnis: { ok: true, isAdmin, adminManaged } · { ok: false, reason } · null = Verzeichnis nicht erreichbar
+export async function recheck(username) {
+  const c = getConfig();
+  if (!c.enabled) return { ok: false, reason: 'LDAP-Anmeldung ausgeschaltet' };
+  let client;
+  try {
+    client = await connect(c);
+    if (c.bindDn) await client.bind(c.bindDn, decrypt(c.bindPasswordEnc));
+    const entry = await findUser(client, c, username);
+    if (!entry) return { ok: false, reason: 'nicht mehr im Verzeichnis' };
+    if (Number(first(attr(entry, 'userAccountControl')) || 0) & 2) return { ok: false, reason: 'im Verzeichnis deaktiviert' };
+    if (!(await inGroup(client, c, entry, c.userGroup))) return { ok: false, reason: 'nicht mehr in der Zugriffsgruppe' };
+    const isAdmin = c.adminGroup ? await inGroup(client, c, entry, c.adminGroup) : false;
+    return { ok: true, isAdmin, adminManaged: !!c.adminGroup };
+  } catch (e) {
+    console.warn(`[ldap] Sitzungsprüfung für ${username} nicht möglich: ${e.message}`);
+    return null;
+  } finally { await client?.unbind().catch(() => {}); }
 }
 
 // Verbindung im Admin-Bereich testen (optional mit Beispiel-Benutzer)

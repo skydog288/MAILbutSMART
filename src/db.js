@@ -8,10 +8,27 @@ export const DATA_DIR = process.env.DATA_DIR || path.resolve('data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
 // ---------- Schlüssel für die Verschlüsselung der Postfach-Passwörter ----------
-function loadKey() {
-  if (process.env.SECRET_KEY) {
-    return crypto.createHash('sha256').update(process.env.SECRET_KEY).digest();
+// Reihenfolge: SECRET_KEY_FILE (z. B. Docker-Secret) → SECRET_KEY → data/secret.key (wird automatisch erzeugt).
+// Ein selbst gewählter Schlüssel muss mindestens 32 Zeichen lang sein, sonst startet der Container nicht.
+const MIN_KEY_LENGTH = 32;
+function checkOwnKey(value, source) {
+  if (value.length < MIN_KEY_LENGTH) {
+    console.error(`[sicherheit] ${source} ist zu kurz (${value.length} Zeichen, mindestens ${MIN_KEY_LENGTH}). ` +
+      'Erzeugen z. B. mit: openssl rand -hex 32');
+    process.exit(1);
   }
+  return crypto.createHash('sha256').update(value).digest();
+}
+function loadKey() {
+  if (process.env.SECRET_KEY_FILE) {
+    let value;
+    try { value = fs.readFileSync(process.env.SECRET_KEY_FILE, 'utf8').trim(); } catch (e) {
+      console.error(`[sicherheit] SECRET_KEY_FILE ${process.env.SECRET_KEY_FILE} ist nicht lesbar: ${e.message}`);
+      process.exit(1);
+    }
+    return checkOwnKey(value, 'SECRET_KEY_FILE');
+  }
+  if (process.env.SECRET_KEY) return checkOwnKey(process.env.SECRET_KEY, 'SECRET_KEY');
   const keyFile = path.join(DATA_DIR, 'secret.key');
   if (!fs.existsSync(keyFile)) {
     fs.writeFileSync(keyFile, crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
@@ -117,6 +134,16 @@ function CREATE_EXTRA() {
   if (!cols.includes('require_totp')) db.exec('ALTER TABLE users ADD COLUMN require_totp INTEGER NOT NULL DEFAULT 0');
   if (!cols.includes('ldap_dn')) db.exec('ALTER TABLE users ADD COLUMN ldap_dn TEXT');
   if (!cols.includes('last_login')) db.exec('ALTER TABLE users ADD COLUMN last_login TEXT');
+  // Sitzungen: letzte Aktivität (Ablauf bei Inaktivität) und letzte Prüfung gegen LDAP/AD
+  const scols = db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name);
+  if (!scols.includes('last_seen')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0');
+    db.prepare('UPDATE sessions SET last_seen = ?').run(Date.now()); // bestehende Sitzungen nicht sofort beenden
+  }
+  if (!scols.includes('ldap_checked')) db.exec('ALTER TABLE sessions ADD COLUMN ldap_checked INTEGER NOT NULL DEFAULT 0');
+  // Anmeldeversuche dauerhaft speichern, damit ein Neustart die Sperre nicht aufhebt
+  db.exec('CREATE TABLE IF NOT EXISTS login_attempts (key TEXT NOT NULL, ts INTEGER NOT NULL)');
+  db.exec('CREATE INDEX IF NOT EXISTS login_attempts_key ON login_attempts (key, ts)');
 }
 
 // 2FA ist Pflicht für Administratoren und für Benutzer, bei denen der Admin es verlangt
@@ -127,4 +154,7 @@ export function userSettings(user) {
 }
 
 // Abgelaufene Sitzungen regelmäßig entfernen
-setInterval(() => db.prepare('DELETE FROM sessions WHERE expires < ?').run(Date.now()), 3600_000).unref();
+setInterval(() => {
+  db.prepare('DELETE FROM sessions WHERE expires < ?').run(Date.now());
+  db.prepare('DELETE FROM login_attempts WHERE ts < ?').run(Date.now() - 3600_000);
+}, 3600_000).unref();

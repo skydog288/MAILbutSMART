@@ -38,8 +38,10 @@ Selbst gehostet als Docker-Container.
   Wer verpflichtet ist und noch keine 2FA hat, muss sie direkt bei der Anmeldung einrichten.
 - **LDAP / Active Directory**: Anmeldung mit dem Windows-Konto (sAMAccountName oder UPN), Benutzer werden automatisch angelegt,
   Zugriffsgruppe und Admin-Gruppe (auch verschachtelt), deaktivierte AD-Konten werden abgewiesen. Lokale Konten funktionieren weiterhin
-- Postfach-Passwörter verschlüsselt mit AES-256-GCM, Schlüssel in `data/secret.key`
-- Schutz vor Brute-Force und CSRF
+- Postfach-Passwörter verschlüsselt mit AES-256-GCM, Schlüssel in `data/secret.key` oder als Docker-Secret
+- Schutz vor Brute-Force (Zähler bleiben auch nach einem Neustart erhalten, Grenze je IP, je Benutzername und je Kombination) und CSRF
+- Abmeldung nach Inaktivität (Standard 12 Stunden); LDAP-Konten werden stündlich gegen das AD geprüft:
+  deaktiviert, gelöscht oder aus der Zugriffsgruppe entfernt → Sitzung endet sofort. Ist der DC nicht erreichbar, bleibt die Sitzung bestehen
 
 ## Installation (Dockhand / docker compose)
 
@@ -84,15 +86,38 @@ Alles liegt im Docker-Volume `mailbutsmart-data` (im Container unter `/data`):
 
 Die Mails selbst bleiben auf dem Mailserver (IMAP).
 
+### Schlüssel auslagern (empfohlen)
+
+Liegt `secret.key` im selben Volume wie die Datenbank, reicht ein gestohlenes Backup, um alle Postfach-Passwörter
+und das LDAP-Dienstkonto zu entschlüsseln. Besser den Schlüssel getrennt ablegen:
+
+1. Den vorhandenen Schlüssel aus dem Container kopieren (sonst sind die gespeicherten Passwörter weg):
+   ```bash
+   mkdir -p /volume1/docker/secrets
+   docker cp mailbutsmart:/data/secret.key /volume1/docker/secrets/mailbutsmart.key
+   chmod 600 /volume1/docker/secrets/mailbutsmart.key
+   ```
+2. In `compose.yaml` die Zeilen zu `SECRET_KEY_FILE` und `secrets` einkommentieren und den Stack neu starten.
+3. Danach `secret.key` aus dem Volume löschen: `docker exec mailbutsmart rm /data/secret.key`
+4. Die Schlüsseldatei **getrennt** von den Daten sichern (z. B. im Bitwarden-Tresor).
+
+Ein selbst gewählter Schlüssel (`SECRET_KEY` oder `SECRET_KEY_FILE`) muss mindestens 32 Zeichen haben, sonst startet der Container nicht.
+Neu erzeugen mit `openssl rand -hex 32`.
+
 ## Einstellungen (Umgebungsvariablen)
 
 | Variable | Standard | Bedeutung |
 |---|---|---|
 | `PORT` | 8080 | Port im Container |
 | `TZ` | Europe/Berlin | Zeitzone für Kalender |
-| `SECRET_KEY` | – | eigener Schlüssel statt `data/secret.key` |
+| `SECRET_KEY` | – | eigener Schlüssel statt `data/secret.key` (mind. 32 Zeichen) |
+| `SECRET_KEY_FILE` | – | Datei mit dem Schlüssel, z. B. ein Docker-Secret (hat Vorrang) |
+| `TRUST_PROXY` | private Netze | IP des Reverse Proxys (Node64); ohne Angabe kann ein Gerät im LAN seine IP vortäuschen |
+| `SESSION_IDLE_HOURS` | 12 | Abmeldung nach so vielen Stunden ohne Aktivität |
+| `LDAP_RECHECK_MINUTES` | 60 | wie oft LDAP-Konten während einer Sitzung geprüft werden |
+| `TLS_INSECURE` | – | `1` schaltet die Zertifikatsprüfung für IMAP/SMTP ab – **nur zum Testen**, erzeugt eine Warnung im Log |
 | `MAX_ATTACHMENT_MB` | 25 | maximale Anhangsgröße |
-| `SESSION_DAYS` | 14 | Gültigkeit einer Anmeldung |
+| `SESSION_DAYS` | 14 | feste Obergrenze einer Anmeldung, auch bei Aktivität |
 | `AUTOREPLY_INTERVAL` | 120 | Prüfintervall der Abwesenheitsnotiz in Sekunden |
 
 ## Tastenkürzel

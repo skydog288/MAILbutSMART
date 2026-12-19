@@ -17,10 +17,21 @@ import { startAutoreply, isActive } from './autoreply.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const PORT = Number(process.env.PORT || 8080);
-const SESSION_DAYS = Number(process.env.SESSION_DAYS || 14);
+const SESSION_DAYS = Number(process.env.SESSION_DAYS || 14);          // feste Obergrenze einer Sitzung
+const SESSION_IDLE_HOURS = Number(process.env.SESSION_IDLE_HOURS || 12); // Abmeldung nach so langer Inaktivität
+const LDAP_RECHECK_MINUTES = Number(process.env.LDAP_RECHECK_MINUTES || 60); // LDAP/AD-Konten regelmäßig neu prüfen
 
 const app = express();
+// TRUST_PROXY: Adresse des Reverse Proxys (Node64), damit nur er die echte Client-IP mitteilen darf.
+// Ohne Angabe wird jedem Rechner mit privater IP vertraut – dann kann ein Gerät im LAN seine IP vortäuschen.
 app.set('trust proxy', process.env.TRUST_PROXY || 'loopback, linklocal, uniquelocal');
+if (!process.env.TRUST_PROXY) console.warn('[sicherheit] TRUST_PROXY ist nicht gesetzt – bitte die IP des Reverse Proxys (Node64) eintragen.');
+if (process.env.TLS_INSECURE === '1') {
+  console.warn('[sicherheit] ==================================================================');
+  console.warn('[sicherheit] TLS_INSECURE=1: Zertifikate von IMAP- und SMTP-Servern werden NICHT geprüft!');
+  console.warn('[sicherheit] Verbindungen können abgehört und manipuliert werden. Nur zum Testen verwenden.');
+  console.warn('[sicherheit] ==================================================================');
+}
 app.disable('x-powered-by');
 app.use(express.json({ limit: '30mb' }));
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: Number(process.env.MAX_ATTACHMENT_MB || 25) * 1024 * 1024 } });
@@ -43,7 +54,8 @@ function parseCookies(req) {
 }
 function setSession(req, res, userId) {
   const token = crypto.randomBytes(32).toString('hex');
-  db.prepare('INSERT INTO sessions (token, user_id, expires) VALUES (?, ?, ?)').run(token, userId, Date.now() + SESSION_DAYS * 86400_000);
+  const now = Date.now();
+  db.prepare('INSERT INTO sessions (token, user_id, expires, last_seen, ldap_checked) VALUES (?, ?, ?, ?, ?)').run(token, userId, now + SESSION_DAYS * 86400_000, now, now);
   res.setHeader('Set-Cookie', `mbs=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${req.secure ? '; Secure' : ''}`);
 }
 function publicUser(u) {
@@ -59,10 +71,41 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
-function auth(req, res, next) {
+const ldapChecks = new Map(); // user_id -> laufende Prüfung (parallele Anfragen warten auf dieselbe)
+async function checkLdapSession(row) {
+  if (!ldapChecks.has(row.id)) {
+    ldapChecks.set(row.id, (async () => {
+      const r = await ldap.recheck(row.username);
+      if (r && !r.ok) {
+        db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.id);
+        console.log(`[ldap] Sitzungen von ${row.username} beendet: ${r.reason}`);
+        return false;
+      }
+      // r === null: Domänencontroller nicht erreichbar → Sitzung bleibt, nächster Versuch nach dem Prüfintervall
+      if (r?.adminManaged) db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(r.isAdmin ? 1 : 0, row.id);
+      db.prepare('UPDATE sessions SET ldap_checked = ? WHERE user_id = ?').run(Date.now(), row.id);
+      return true;
+    })().finally(() => ldapChecks.delete(row.id)));
+  }
+  return ldapChecks.get(row.id);
+}
+
+async function auth(req, res, next) {
   const token = parseCookies(req).mbs;
-  const row = token && db.prepare('SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ? AND s.expires > ?').get(token, Date.now());
+  const now = Date.now();
+  const s = token && db.prepare('SELECT * FROM sessions WHERE token = ? AND expires > ? AND last_seen > ?').get(token, now, now - SESSION_IDLE_HOURS * 3600_000);
+  if (!s) {
+    if (token) db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    return res.status(401).json({ error: 'Nicht angemeldet' });
+  }
+  let row = db.prepare('SELECT * FROM users WHERE id = ?').get(s.user_id);
   if (!row) return res.status(401).json({ error: 'Nicht angemeldet' });
+  if (row.auth_source === 'ldap' && now - s.ldap_checked > LDAP_RECHECK_MINUTES * 60_000) {
+    if (!(await checkLdapSession(row))) return res.status(401).json({ error: 'Nicht angemeldet' });
+    row = db.prepare('SELECT * FROM users WHERE id = ?').get(s.user_id);
+  }
+  // Aktivität höchstens einmal pro Minute speichern
+  if (now - s.last_seen > 60_000) db.prepare('UPDATE sessions SET last_seen = ? WHERE token = ?').run(now, token);
   req.user = row; req.token = token;
   // Pflicht-2FA: bis zur Einrichtung sind nur Profil, 2FA-Einrichtung und Abmelden erlaubt
   if (totpRequired(row) && !row.totp_secret && !TOTP_SETUP_PATHS.has(req.originalUrl.split('?')[0])) {
@@ -74,19 +117,23 @@ const TOTP_SETUP_PATHS = new Set(['/api/me', '/api/me/totp/setup', '/api/me/totp
 const admin = (req, res, next) => (req.user.is_admin ? next() : res.status(403).json({ error: 'Nur für Administratoren' }));
 
 // ---------- Ersteinrichtung & Anmeldung ----------
-const attempts = new Map();
-const usedCodes = new Map(); // Schutz gegen erneute Verwendung eines TOTP-Codes
-setInterval(() => { const now = Date.now(); for (const [k, v] of attempts) if (!v.some((t) => now - t < 15 * 60_000)) attempts.delete(k); }, 10 * 60_000).unref();
-function throttle(key) {
-  const ipKey = `ip|${key.split('|')[0]}`;
+// Anmeldeversuche liegen in der Datenbank und überstehen einen Neustart. Grenzen je 15 Minuten:
+//   40 je IP-Adresse · 10 je IP + Benutzername · 30 je Benutzername (gegen verteilte Angriffe von vielen IPs)
+const usedCodes = new Map(); // Schutz gegen erneute Verwendung eines TOTP-Codes (kurzlebig, darf im Speicher liegen)
+const WINDOW = 15 * 60_000;
+const countAttempts = db.prepare('SELECT COUNT(*) n FROM login_attempts WHERE key = ? AND ts > ?');
+const addAttempt = db.prepare('INSERT INTO login_attempts (key, ts) VALUES (?, ?)');
+function throttle(ip, username) {
   const now = Date.now();
-  const ip = (attempts.get(ipKey) || []).filter((t) => now - t < 15 * 60_000);
-  if (ip.length >= 40) throw bad('Zu viele Anmeldeversuche von dieser Adresse – bitte 15 Minuten warten.', 429);
-  ip.push(now); attempts.set(ipKey, ip);
-  const a = (attempts.get(key) || []).filter((t) => now - t < 15 * 60_000);
-  if (a.length >= 10) throw bad('Zu viele Anmeldeversuche – bitte 15 Minuten warten.', 429);
-  a.push(now); attempts.set(key, a);
+  const limits = [
+    [`ip|${ip}`, 40, 'Zu viele Anmeldeversuche von dieser Adresse – bitte 15 Minuten warten.'],
+    [`ipuser|${ip}|${username}`, 10, 'Zu viele Anmeldeversuche – bitte 15 Minuten warten.'],
+    [`user|${username}`, 30, 'Zu viele Anmeldeversuche für dieses Konto – bitte 15 Minuten warten.'],
+  ];
+  for (const [key, max, msg] of limits) if (countAttempts.get(key, now - WINDOW).n >= max) throw bad(msg, 429);
+  db.transaction(() => { for (const [key] of limits) addAttempt.run(key, now); })();
 }
+const clearAttempts = (ip, username) => db.prepare('DELETE FROM login_attempts WHERE key IN (?, ?)').run(`ipuser|${ip}|${username}`, `user|${username}`);
 
 app.get('/api/setup-status', (req, res) => res.json({ needsSetup: db.prepare('SELECT COUNT(*) n FROM users').get().n === 0, ldap: ldap.getConfig().enabled }));
 
@@ -101,7 +148,8 @@ app.post('/api/setup', wrap(async (req, res) => {
 
 app.post('/api/login', wrap(async (req, res) => {
   const { username = '', password = '', totp } = req.body || {};
-  throttle(`${req.ip}|${username.toLowerCase()}`);
+  const uname = String(username).trim().toLowerCase();
+  throttle(req.ip, uname);
   let u = db.prepare('SELECT * FROM users WHERE username = ?').get(username.trim());
   if (u && u.auth_source === 'local') {
     if (!bcrypt.compareSync(password, u.password_hash)) throw bad('Benutzername oder Passwort falsch.', 401);
@@ -132,7 +180,7 @@ app.post('/api/login', wrap(async (req, res) => {
     if (usedCodes.get(u.id) === code) throw bad('Dieser Code wurde gerade schon verwendet – bitte den nächsten abwarten.', 401);
     usedCodes.set(u.id, code); setTimeout(() => { if (usedCodes.get(u.id) === code) usedCodes.delete(u.id); }, 120_000).unref();
   }
-  attempts.delete(`${req.ip}|${username.toLowerCase()}`);
+  clearAttempts(req.ip, uname);
   db.prepare("UPDATE users SET last_login = datetime('now') WHERE id = ?").run(u.id);
   setSession(req, res, u.id);
   res.json({ ok: true, mustSetupTotp: totpRequired(u) && !u.totp_secret });
