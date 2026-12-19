@@ -24,6 +24,8 @@ Selbst gehostet als Docker-Container.
 - pro Postfach, optional mit Zeitraum
 - läuft im Container und funktioniert deshalb auch mit Hetzner
 - jeder Absender bekommt höchstens alle 4 Tage eine Antwort; Newsletter, Listen und noreply-Adressen werden übersprungen
+- keine Antwort auf Unzustellbarkeitsmeldungen und auf Mails, die der Mailserver als Spam markiert hat
+- höchstens 50 Antworten pro Postfach und Tag (`AUTOREPLY_MAX_PER_DAY`) – schützt die Absenderadresse vor Sperrlisten
 
 **Kalender (CalDAV)**
 - Ansichten Tag, Arbeitswoche, Woche und Monat; Mini-Kalender; Kalender ein- und ausblenden
@@ -39,6 +41,9 @@ Selbst gehostet als Docker-Container.
 - **LDAP / Active Directory**: Anmeldung mit dem Windows-Konto (sAMAccountName oder UPN), Benutzer werden automatisch angelegt,
   Zugriffsgruppe und Admin-Gruppe (auch verschachtelt), deaktivierte AD-Konten werden abgewiesen. Lokale Konten funktionieren weiterhin
 - Postfach-Passwörter verschlüsselt mit AES-256-GCM, Schlüssel in `data/secret.key` oder als Docker-Secret
+- Passwörter: mindestens 10 Zeichen und Abgleich mit bekannten Datenlecks (Have I Been Pwned; übertragen werden nur
+  die ersten 5 Zeichen des Hashs, nie das Passwort). Ist der Dienst nicht erreichbar, wird das Passwort trotzdem angenommen
+- Sicherheits-Header (CSP, Permissions-Policy, Cross-Origin-Schutz, HSTS bei HTTPS); Anmelde-Cookie mit `SameSite=Strict`
 - Schutz vor Brute-Force (Zähler bleiben auch nach einem Neustart erhalten, Grenze je IP, je Benutzername und je Kombination) und CSRF
 - Abmeldung nach Inaktivität (Standard 12 Stunden); LDAP-Konten werden stündlich gegen das AD geprüft:
   deaktiviert, gelöscht oder aus der Zugriffsgruppe entfernt → Sitzung endet sofort. Ist der DC nicht erreichbar, bleibt die Sitzung bestehen
@@ -57,6 +62,8 @@ Selbst gehostet als Docker-Container.
 Der Container hängt im macvlan-Netz `homelab` mit der IP **192.168.111.48**.
 Für den Zugriff von außen in Node64 einen Proxy-Host auf `192.168.111.48:8080` anlegen.
 Server-Sent Events (Live-Aktualisierung) brauchen keine besondere Proxy-Einstellung.
+HSTS am besten in Node64 aktivieren (dort endet HTTPS). Erscheint nach dem Speichern „Ungültige Anfrage (fremde Herkunft)“,
+reicht der Proxy die Adresse nicht weiter – dann in der `compose.yaml` `ALLOWED_ORIGINS` mit der externen Adresse setzen.
 
 ## LDAP / Active Directory einrichten
 
@@ -115,6 +122,9 @@ Neu erzeugen mit `openssl rand -hex 32`.
 | `TRUST_PROXY` | private Netze | IP des Reverse Proxys (Node64); ohne Angabe kann ein Gerät im LAN seine IP vortäuschen |
 | `SESSION_IDLE_HOURS` | 12 | Abmeldung nach so vielen Stunden ohne Aktivität |
 | `LDAP_RECHECK_MINUTES` | 60 | wie oft LDAP-Konten während einer Sitzung geprüft werden |
+| `ALLOWED_ORIGINS` | – | weitere erlaubte Adressen, z. B. `https://mail.itbutsmart.de` – nur nötig, falls ändernde Aktionen mit „fremde Herkunft“ abgewiesen werden |
+| `HIBP_CHECK` | an | `0` schaltet den Abgleich mit Have I Been Pwned ab |
+| `AUTOREPLY_MAX_PER_DAY` | 50 | maximale Anzahl Abwesenheitsantworten pro Postfach und Tag |
 | `TLS_INSECURE` | – | `1` schaltet die Zertifikatsprüfung für IMAP/SMTP ab – **nur zum Testen**, erzeugt eine Warnung im Log |
 | `MAX_ATTACHMENT_MB` | 25 | maximale Anhangsgröße |
 | `SESSION_DAYS` | 14 | feste Obergrenze einer Anmeldung, auch bei Aktivität |

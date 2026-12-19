@@ -41,6 +41,11 @@ app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  // HSTS nur, wenn die Anfrage per HTTPS kam (hinter Node64: X-Forwarded-Proto) – sonst würde HTTP-Zugriff im LAN gesperrt
+  if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data:; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'");
   next();
 });
@@ -56,7 +61,24 @@ function setSession(req, res, userId) {
   const token = crypto.randomBytes(32).toString('hex');
   const now = Date.now();
   db.prepare('INSERT INTO sessions (token, user_id, expires, last_seen, ldap_checked) VALUES (?, ?, ?, ?, ?)').run(token, userId, now + SESSION_DAYS * 86400_000, now, now);
-  res.setHeader('Set-Cookie', `mbs=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${req.secure ? '; Secure' : ''}`);
+  res.setHeader('Set-Cookie', `mbs=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_DAYS * 86400}${req.secure ? '; Secure' : ''}`);
+}
+// Passwortprüfung: Mindestlänge + Abgleich mit geleakten Passwörtern (Have I Been Pwned, k-Anonymität:
+// es werden nur die ersten 5 Zeichen des SHA-1-Hashs übertragen). HIBP_CHECK=0 schaltet den Abgleich ab.
+async function checkPassword(password, label = 'Das Passwort') {
+  if (!password || password.length < 10) throw bad(`${label} braucht mindestens 10 Zeichen.`);
+  if (process.env.HIBP_CHECK === '0') return;
+  const hash = crypto.createHash('sha1').update(password, 'utf8').digest('hex').toUpperCase();
+  try {
+    const r = await fetch(`https://api.pwnedpasswords.com/range/${hash.slice(0, 5)}`, { headers: { 'Add-Padding': 'true', 'User-Agent': 'MAILbutSMART' }, signal: AbortSignal.timeout(4000) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const hit = (await r.text()).split('\n').find((l) => l.startsWith(hash.slice(5)));
+    const count = hit ? Number(hit.split(':')[1]) : 0;
+    if (count > 0) throw bad(`${label} ist in bekannten Datenlecks aufgetaucht (${count.toLocaleString('de-DE')}-mal) – bitte ein anderes wählen.`);
+  } catch (e) {
+    if (e.status) throw e;
+    console.warn(`[sicherheit] Passwort-Abgleich mit Have I Been Pwned nicht möglich (${e.message}) – Passwort wird ohne Abgleich angenommen.`);
+  }
 }
 function publicUser(u) {
   return {
@@ -66,8 +88,25 @@ function publicUser(u) {
 }
 
 // Schutz gegen Cross-Site-Anfragen: ändernde Aufrufe brauchen unseren Header
+// Zusätzlich: Browser schicken bei ändernden Aufrufen den Origin mit – er muss zu unserer eigenen Adresse passen.
+// ALLOWED_ORIGINS (kommagetrennt, z. B. https://mail.itbutsmart.de) erlaubt weitere Adressen, falls der Proxy den Host umschreibt.
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').map((o) => o.trim().toLowerCase()).filter(Boolean);
+function originOk(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true; // kein Browser oder sehr alter Browser – der Header-Schutz oben greift trotzdem
+  if (origin === 'null') return false;
+  let host;
+  try { host = new URL(origin).host.toLowerCase(); } catch { return false; }
+  if (ALLOWED_ORIGINS.includes(origin.toLowerCase())) return true;
+  const own = [req.headers['x-forwarded-host'], req.headers.host].filter(Boolean).flatMap((h) => String(h).split(',')).map((h) => h.trim().toLowerCase());
+  return own.includes(host);
+}
 app.use('/api', (req, res, next) => {
   if (req.method !== 'GET' && req.headers['x-mbs'] !== '1') return res.status(403).json({ error: 'Ungültige Anfrage' });
+  if (req.method !== 'GET' && !originOk(req)) {
+    console.warn(`[sicherheit] Anfrage mit fremdem Origin abgewiesen: ${req.headers.origin} (Host: ${req.headers.host})`);
+    return res.status(403).json({ error: 'Ungültige Anfrage (fremde Herkunft)' });
+  }
   next();
 });
 
@@ -140,7 +179,8 @@ app.get('/api/setup-status', (req, res) => res.json({ needsSetup: db.prepare('SE
 app.post('/api/setup', wrap(async (req, res) => {
   if (db.prepare('SELECT COUNT(*) n FROM users').get().n > 0) throw bad('Bereits eingerichtet', 409);
   const { username, password, displayName } = req.body || {};
-  if (!username || !password || password.length < 10) throw bad('Benutzername und ein Passwort mit mindestens 10 Zeichen angeben.');
+  if (!username) throw bad('Benutzername angeben.');
+  await checkPassword(password);
   const r = db.prepare('INSERT INTO users (username, display_name, password_hash, is_admin) VALUES (?, ?, ?, 1)').run(username.trim(), displayName || username, bcrypt.hashSync(password, 12));
   setSession(req, res, r.lastInsertRowid);
   res.json({ ok: true });
@@ -188,7 +228,7 @@ app.post('/api/login', wrap(async (req, res) => {
 
 app.post('/api/logout', auth, (req, res) => {
   db.prepare('DELETE FROM sessions WHERE token = ?').run(req.token);
-  res.setHeader('Set-Cookie', 'mbs=; Path=/; Max-Age=0');
+  res.setHeader('Set-Cookie', 'mbs=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
   res.json({ ok: true });
 });
 
@@ -199,15 +239,15 @@ app.put('/api/me', auth, (req, res) => {
   db.prepare('UPDATE users SET display_name = COALESCE(?, display_name), settings = ? WHERE id = ?').run(displayName ?? null, JSON.stringify(s), req.user.id);
   res.json(publicUser(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id)));
 });
-app.post('/api/me/password', auth, (req, res) => {
+app.post('/api/me/password', auth, wrap(async (req, res) => {
   if (req.user.auth_source !== 'local') throw bad('Dein Passwort wird im Verzeichnis (LDAP/AD) verwaltet.');
   const { current, password } = req.body || {};
   if (!bcrypt.compareSync(current || '', req.user.password_hash)) throw bad('Aktuelles Passwort ist falsch.', 401);
-  if (!password || password.length < 10) throw bad('Das neue Passwort braucht mindestens 10 Zeichen.');
+  await checkPassword(password, 'Das neue Passwort');
   db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(bcrypt.hashSync(password, 12), req.user.id);
   db.prepare('DELETE FROM sessions WHERE user_id = ? AND token <> ?').run(req.user.id, req.token);
   res.json({ ok: true });
-});
+}));
 
 // Zwei-Faktor-Anmeldung (TOTP, z. B. Microsoft/Google Authenticator, Bitwarden)
 const pendingTotp = new Map();
@@ -242,23 +282,24 @@ app.get('/api/admin/users', auth, admin, (req, res) => {
     u.require_totp AS requireTotp, u.auth_source AS authSource, u.last_login AS lastLogin,
     (SELECT COUNT(*) FROM accounts a WHERE a.user_id = u.id) AS accounts FROM users u ORDER BY u.username`).all());
 });
-app.post('/api/admin/users', auth, admin, (req, res) => {
+app.post('/api/admin/users', auth, admin, wrap(async (req, res) => {
   const { username, password, displayName, isAdmin, requireTotp } = req.body || {};
-  if (!username || !password || password.length < 10) throw bad('Benutzername und ein Passwort mit mindestens 10 Zeichen angeben.');
+  if (!username) throw bad('Benutzername angeben.');
+  await checkPassword(password);
   if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username.trim())) throw bad('Diesen Benutzernamen gibt es schon.', 409);
   db.prepare('INSERT INTO users (username, display_name, password_hash, is_admin, require_totp) VALUES (?, ?, ?, ?, ?)').run(username.trim(), displayName || username, bcrypt.hashSync(password, 12), isAdmin ? 1 : 0, requireTotp ? 1 : 0);
   res.json({ ok: true });
-});
-app.put('/api/admin/users/:id', auth, admin, (req, res) => {
+}));
+app.put('/api/admin/users/:id', auth, admin, wrap(async (req, res) => {
   const { password, displayName, isAdmin, resetTotp, requireTotp } = req.body || {};
   const id = Number(req.params.id);
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
   if (!target) throw bad('Benutzer nicht gefunden', 404);
   if (password && target.auth_source !== 'local') throw bad('Das Passwort dieses Benutzers wird im Verzeichnis (LDAP/AD) verwaltet.');
+  if (password) await checkPassword(password); // vor allen Änderungen prüfen
   if (requireTotp !== undefined) db.prepare('UPDATE users SET require_totp = ? WHERE id = ?').run(requireTotp ? 1 : 0, id);
   if (id === req.user.id && isAdmin === false) throw bad('Du kannst dir selbst die Admin-Rechte nicht entziehen.');
   if (password) {
-    if (password.length < 10) throw bad('Das Passwort braucht mindestens 10 Zeichen.');
     db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(bcrypt.hashSync(password, 12), id);
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
   }
@@ -266,7 +307,7 @@ app.put('/api/admin/users/:id', auth, admin, (req, res) => {
   if (isAdmin !== undefined) db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(isAdmin ? 1 : 0, id);
   if (resetTotp) { db.prepare('UPDATE users SET totp_secret = NULL WHERE id = ?').run(id); db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id); }
   res.json({ ok: true });
-});
+}));
 app.delete('/api/admin/users/:id', auth, admin, (req, res) => {
   const id = Number(req.params.id);
   if (id === req.user.id) throw bad('Du kannst dich nicht selbst löschen.');

@@ -141,6 +141,10 @@ function CREATE_EXTRA() {
     db.prepare('UPDATE sessions SET last_seen = ?').run(Date.now()); // bestehende Sitzungen nicht sofort beenden
   }
   if (!scols.includes('ldap_checked')) db.exec('ALTER TABLE sessions ADD COLUMN ldap_checked INTEGER NOT NULL DEFAULT 0');
+  // Abwesenheitsnotiz: Zähler für das Tageslimit
+  const acols = db.prepare('PRAGMA table_info(autoreply)').all().map((c) => c.name);
+  if (!acols.includes('sent_day')) db.exec('ALTER TABLE autoreply ADD COLUMN sent_day TEXT');
+  if (!acols.includes('sent_count')) db.exec('ALTER TABLE autoreply ADD COLUMN sent_count INTEGER NOT NULL DEFAULT 0');
   // Anmeldeversuche dauerhaft speichern, damit ein Neustart die Sperre nicht aufhebt
   db.exec('CREATE TABLE IF NOT EXISTS login_attempts (key TEXT NOT NULL, ts INTEGER NOT NULL)');
   db.exec('CREATE INDEX IF NOT EXISTS login_attempts_key ON login_attempts (key, ts)');

@@ -7,6 +7,9 @@ import { sendRaw } from './smtp.js';
 
 const INTERVAL = Number(process.env.AUTOREPLY_INTERVAL || 120) * 1000;
 const RESEND_DAYS = 4; // gleicher Absender bekommt frühestens nach 4 Tagen erneut eine Antwort
+// Obergrenze pro Postfach und Tag – schützt vor Massenantworten auf Spam mit gefälschtem Absender (Backscatter)
+const MAX_PER_DAY = Number(process.env.AUTOREPLY_MAX_PER_DAY || 50);
+const today = () => new Date().toLocaleDateString('sv-SE', { timeZone: process.env.TZ || 'Europe/Berlin' });
 
 export function isActive(r, now = new Date()) {
   if (!r?.enabled) return false;
@@ -15,15 +18,19 @@ export function isActive(r, now = new Date()) {
   return true;
 }
 
-function shouldSkip(p, account) {
+function shouldSkip(p, account, raw = '') {
   const h = (k) => String(p.headers.get(k) || '').toLowerCase();
+  // Leerer Umschlag-Absender = Unzustellbarkeitsmeldung (RFC 3834: niemals beantworten)
+  if (/^return-path:\s*<\s*>\s*$/im.test(raw)) return true;
+  // Spam-Kennzeichnung des Mailservers (Hetzner/SpamAssassin, rspamd)
+  if (/^yes/.test(h('x-spam-status')) || /^yes/.test(h('x-spam')) || h('x-spam-flag').includes('yes')) return true;
   const from = (p.from?.value?.[0]?.address || '').toLowerCase();
   if (!from || from === account.email.toLowerCase()) return true;
   if (/^(mailer-daemon|postmaster|no-?reply|do-?not-?reply|bounce|notifications?)[@+.-]/.test(from)) return true;
   if (h('auto-submitted') && h('auto-submitted') !== 'no') return true;
   if (/bulk|list|junk/.test(h('precedence'))) return true;
   if (p.headers.has('list-id') || p.headers.has('list-unsubscribe')) return true;
-  if (h('x-autoreply') || h('x-autorespond') || p.headers.has('x-spam-flag') && h('x-spam-flag').includes('yes')) return true;
+  if (h('x-autoreply') || h('x-autorespond')) return true;
   return false;
 }
 
@@ -44,14 +51,20 @@ async function processAccount(account, r) {
     const replied = JSON.parse(r.replied || '{}');
     const cutoff = Date.now() - RESEND_DAYS * 86400_000;
     for (const k of Object.keys(replied)) if (replied[k] < cutoff) delete replied[k];
+    let sentToday = r.sent_day === today() ? r.sent_count : 0;
     const msgs = [];
     for await (const m of client.fetch(`${last + 1}:*`, { uid: true, headers: true }, { uid: true })) if (m.uid > last) msgs.push(m);
     for (const m of msgs) {
       last = Math.max(last, m.uid);
       const p = await simpleParser(m.headers);
-      if (shouldSkip(p, account)) continue;
+      if (shouldSkip(p, account, m.headers.toString('utf8'))) continue;
       const from = p.from.value[0].address.toLowerCase();
       if (replied[from]) continue;
+      if (sentToday >= MAX_PER_DAY) {
+        if (sentToday === MAX_PER_DAY) console.warn(`[abwesenheit] Tageslimit von ${MAX_PER_DAY} Antworten für ${account.email} erreicht – weitere Antworten erst morgen.`);
+        sentToday = MAX_PER_DAY + 1; // Warnung nur einmal
+        continue;
+      }
       try {
         await sendRaw(account, {
           from: { name: account.sender_name || account.name, address: account.email },
@@ -63,10 +76,12 @@ async function processAccount(account, r) {
           headers: { 'Auto-Submitted': 'auto-replied', 'X-Autoreply': 'yes', Precedence: 'auto_reply' },
         });
         replied[from] = Date.now();
+        sentToday++;
         console.log(`[abwesenheit] Antwort an ${from} (Konto ${account.email})`);
       } catch (e) { console.warn('[abwesenheit] Versand fehlgeschlagen:', e.message); }
     }
-    db.prepare('UPDATE autoreply SET last_uid = ?, replied = ? WHERE account_id = ?').run(last, JSON.stringify(replied), account.id);
+    db.prepare('UPDATE autoreply SET last_uid = ?, replied = ?, sent_day = ?, sent_count = ? WHERE account_id = ?')
+      .run(last, JSON.stringify(replied), today(), Math.min(sentToday, MAX_PER_DAY), account.id);
   } finally { await client.logout().catch(() => {}); }
 }
 
