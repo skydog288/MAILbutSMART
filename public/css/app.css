@@ -373,3 +373,115 @@ table.users th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
   .compose.popout { inset: 0; width: auto; height: auto; border-radius: 0; }
   .grid2, .grid3 { grid-template-columns: 1fr; }
 }
+
+/* ==========================================================================
+   Helles Blau/Weiß-Design (Outlook-Stil) – aktiv über <html data-theme="outlook">
+   ========================================================================== */
+:root[data-theme="outlook"] {
+  color-scheme: light;
+  --bg: #F3F2F1;
+  --bg-2: #FAF9F8;
+  --panel: #FFFFFF;
+  --panel-2: #EDEBE9;
+  --panel-3: #DEECF9;
+  --navy: #DEECF9;
+  --line: #E1DFDD;
+  --line-2: #C8C6C4;
+  --orange: #0F6CBD;
+  --orange-2: #115EA3;
+  --orange-soft: rgba(15, 108, 189, .10);
+  --ice: #0F6CBD;
+  --ice-soft: rgba(15, 108, 189, .07);
+  --text: #242424;
+  --muted: #605E5C;
+  --dim: #8A8886;
+  --danger: #C50F1F;
+  --ok: #107C10;
+  --shadow: 0 8px 28px rgba(0, 0, 0, .14), 0 2px 6px rgba(0, 0, 0, .08);
+}
+[data-theme="outlook"] ::selection { background: rgba(15, 108, 189, .25); }
+[data-theme="outlook"] ::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, .18); background-clip: padding-box; border: 2px solid transparent; }
+[data-theme="outlook"] ::-webkit-scrollbar-thumb:hover { background: rgba(0, 0, 0, .32); background-clip: padding-box; border: 2px solid transparent; }
+
+/* Buttons */
+[data-theme="outlook"] .btn { background: #FFFFFF; }
+[data-theme="outlook"] .btn:hover { background: #F3F2F1; border-color: #A19F9D; }
+[data-theme="outlook"] .btn.danger.solid { background: var(--danger); border-color: var(--danger); color: #FFFFFF; }
+[data-theme="outlook"] .btn.primary { background: var(--orange); border-color: var(--orange); color: #FFFFFF; }
+[data-theme="outlook"] .btn.primary:hover { background: var(--orange-2); border-color: var(--orange-2); }
+[data-theme="outlook"] .btn.ghost { background: transparent; }
+[data-theme="outlook"] .btn.ghost:hover { background: var(--ice-soft); }
+[data-theme="outlook"] .input, [data-theme="outlook"] select.input, [data-theme="outlook"] textarea.input { background-color: #FFFFFF; }
+[data-theme="outlook"] select.input { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23605E5C' stroke-width='2.5'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); }
+
+/* Login */
+[data-theme="outlook"] .auth { background:
+    radial-gradient(700px 480px at 18% 12%, rgba(15, 108, 189, .16), transparent 60%),
+    radial-gradient(700px 500px at 85% 90%, rgba(15, 108, 189, .10), transparent 60%),
+    #F3F2F1; }
+[data-theme="outlook"] .auth-card { background: #FFFFFF; border-color: var(--line); }
+
+/* Blaue Kopfleiste wie Outlook */
+[data-theme="outlook"] .topbar { background: #0F6CBD; border-bottom-color: #0F6CBD; color: #FFFFFF; }
+[data-theme="outlook"] .topbar::after { display: none; }
+[data-theme="outlook"] .topbar .brand .word, [data-theme="outlook"] .topbar .brand .word .but, [data-theme="outlook"] .topbar .brand .word .smart { color: #FFFFFF; }
+[data-theme="outlook"] .topbar .brand .word .but { opacity: .85; }
+[data-theme="outlook"] .apps button { color: rgba(255, 255, 255, .85); }
+[data-theme="outlook"] .apps button:hover { color: #FFFFFF; background: rgba(255, 255, 255, .14); }
+[data-theme="outlook"] .apps button.active { color: #FFFFFF; background: rgba(255, 255, 255, .20); box-shadow: inset 0 -2px 0 #FFFFFF; }
+[data-theme="outlook"] .search input { background: #FFFFFF; border-color: transparent; color: #242424; }
+[data-theme="outlook"] .search input:focus { background: #FFFFFF; border-color: #FFFFFF; box-shadow: 0 0 0 2px rgba(255, 255, 255, .5); }
+[data-theme="outlook"] .search input:disabled { background: rgba(255, 255, 255, .75); }
+[data-theme="outlook"] .search svg { color: #0F6CBD; z-index: 1; }
+[data-theme="outlook"] .topbar .icon-btn { color: #FFFFFF; }
+[data-theme="outlook"] .topbar .icon-btn:hover { background: rgba(255, 255, 255, .16); color: #FFFFFF; }
+[data-theme="outlook"] .me-btn .avatar { background: #0C3B5E; color: #FFFFFF; box-shadow: 0 0 0 2px #0F6CBD, 0 0 0 3px rgba(255, 255, 255, .6); }
+
+/* Menüs & Dialoge */
+[data-theme="outlook"] .menu, [data-theme="outlook"] .suggest { background: #FFFFFF; border-color: var(--line); }
+[data-theme="outlook"] .overlay { background: rgba(0, 0, 0, .32); }
+[data-theme="outlook"] .dialog { background: #FFFFFF; border-color: var(--line); }
+[data-theme="outlook"] .settings nav button.active { background: var(--panel-3); color: var(--orange); }
+[data-theme="outlook"] .card { background: #FAF9F8; }
+[data-theme="outlook"] .toast { background: #FFFFFF; border-color: var(--line); color: var(--text); }
+[data-theme="outlook"] .toast.error { border-color: rgba(197, 15, 31, .5); }
+
+/* Mail */
+[data-theme="outlook"] .nav { background: #FAF9F8; }
+[data-theme="outlook"] .acc-head { color: var(--text); }
+[data-theme="outlook"] .folder.active { background: var(--panel-3); font-weight: 600; }
+[data-theme="outlook"] .folder.active svg { color: var(--orange); }
+[data-theme="outlook"] .folder .count { color: var(--orange); }
+[data-theme="outlook"] .list-pane { background: #FFFFFF; }
+[data-theme="outlook"] .group-head { background: #FFFFFF; }
+[data-theme="outlook"] .msg:hover { background: #F5F5F5; }
+[data-theme="outlook"] .msg.selected { background: var(--panel-3); }
+[data-theme="outlook"] .chip.active { border-color: rgba(15, 108, 189, .45); }
+[data-theme="outlook"] .ribbon, [data-theme="outlook"] .compose-bar, [data-theme="outlook"] .toolbar, [data-theme="outlook"] .cal-bar { background: #FFFFFF; }
+[data-theme="outlook"] .banner { background: #FAF9F8; }
+[data-theme="outlook"] .banner.accent { border-color: rgba(15, 108, 189, .35); }
+[data-theme="outlook"] .att { background: #FFFFFF; }
+[data-theme="outlook"] .att .ext { color: var(--orange); }
+[data-theme="outlook"] .paper { border: 1px solid var(--line); box-shadow: 0 1px 2px rgba(0, 0, 0, .06); }
+[data-theme="outlook"] .compose { background: #FFFFFF; }
+[data-theme="outlook"] .editor { border: 1px solid var(--line); }
+[data-theme="outlook"] .mini-editor .editor { border: 0; }
+[data-theme="outlook"] .pill { background: #EDEBE9; }
+[data-theme="outlook"] .pill.invalid { background: rgba(197, 15, 31, .10); color: #A80000; }
+[data-theme="outlook"] .pill button:hover { background: rgba(0, 0, 0, .08); }
+[data-theme="outlook"] .cf select.plain option { background: #FFFFFF; }
+[data-theme="outlook"] .dropzone { background: rgba(255, 255, 255, .9); }
+
+/* Kalender */
+[data-theme="outlook"] .cal-side { background: #FAF9F8; }
+[data-theme="outlook"] .cal-main { background: #FFFFFF; }
+[data-theme="outlook"] .mini-grid .d.today, [data-theme="outlook"] .mcell.today .dn { color: #FFFFFF; }
+[data-theme="outlook"] .daycol .half { border-top-color: rgba(0, 0, 0, .05); }
+[data-theme="outlook"] .daycol.today { background-color: rgba(15, 108, 189, .04); }
+[data-theme="outlook"] .mcell.other { background: #FAF9F8; }
+[data-theme="outlook"] .ev:hover { filter: brightness(.95); }
+[data-theme="outlook"] .tag.ok { background: rgba(16, 124, 16, .10); }
+
+/* Design-Schalter */
+.auth-theme { position: fixed; top: 14px; right: 14px; z-index: 5; }
+[data-theme="outlook"] .auth-theme { color: var(--orange); background: #FFFFFF; box-shadow: 0 1px 3px rgba(0, 0, 0, .12); }
