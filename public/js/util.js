@@ -103,6 +103,8 @@ const P = {
   highlight: '<path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>',
   alert: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4M12 17h.01"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
   bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/>',
   star: '<path d="m12 2 3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z"/>',
 };
@@ -311,4 +313,26 @@ export function cleanHtml(html) {
     }
   });
   return doc.body.firstChild.innerHTML;
+}
+
+// ---------- Design umschalten (Navy ⇄ Blau/Weiß) ----------
+export function isLightTheme() { return document.documentElement.getAttribute('data-theme') === 'outlook'; }
+export function setTheme(name) {
+  if (name === 'outlook') document.documentElement.setAttribute('data-theme', 'outlook');
+  else document.documentElement.removeAttribute('data-theme');
+  try { localStorage.setItem('mbs.theme', name); } catch { /* ignorieren */ }
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', name === 'outlook' ? '#0F6CBD' : '#0E1B2E');
+  window.dispatchEvent(new CustomEvent('mbs:theme', { detail: name }));
+}
+export function themeToggle(extraClass = '') {
+  const btn = h('button', { class: `icon-btn theme-btn ${extraClass}`, type: 'button', onclick: () => setTheme(isLightTheme() ? 'navy' : 'outlook') });
+  const sync = () => {
+    const light = isLightTheme();
+    btn.replaceChildren(icon(light ? 'moon' : 'sun'));
+    btn.title = light ? 'Dunkles Design (Navy)' : 'Helles Design (Blau/Weiß)';
+    btn.setAttribute('aria-label', btn.title);
+  };
+  window.addEventListener('mbs:theme', sync);
+  sync();
+  return btn;
 }

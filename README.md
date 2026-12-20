@@ -3,6 +3,8 @@
 Webmail im ITbutSMART-Design, aufgebaut wie Outlook: Ordner, Nachrichtenliste, Lesebereich, Kalender.
 Selbst gehostet als Docker-Container.
 
+Zwei Designs: dunkles ITbutSMART-Navy oder helles Blau/Weiß im Outlook-Stil – umschaltbar per Sonne/Mond-Knopf oben rechts (auch auf der Anmeldeseite). Die Wahl merkt sich der Browser.
+
 ## Funktionen
 
 **E-Mail (IMAP/SMTP)**

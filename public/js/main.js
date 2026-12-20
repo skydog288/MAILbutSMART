@@ -1,5 +1,5 @@
 // MAILbutSMART – Start, Anmeldung, App-Rahmen
-import { api, get, post, h, $, icon, logo, avatar, menu, state, toast, fail } from './util.js';
+import { api, get, post, h, $, icon, logo, avatar, menu, state, toast, fail, themeToggle } from './util.js';
 import { MailView } from './mail.js';
 import { CalendarView } from './calendar.js';
 import { openSettings } from './settings.js';
@@ -24,7 +24,7 @@ function renderSetup() {
     if (f.password.value !== f.password2.value) { err.textContent = 'Die Passwörter stimmen nicht überein.'; return; }
     try { await post('/api/setup', { displayName: f.displayName.value, username: f.username.value, password: f.password.value }); location.reload(); } catch (e2) { err.textContent = e2.message; }
   };
-  root.replaceChildren(h('div', { class: 'auth' }, h('form', { class: 'auth-card stack', onsubmit: submit },
+  root.replaceChildren(h('div', { class: 'auth' }, themeToggle('auth-theme'), h('form', { class: 'auth-card stack', onsubmit: submit },
     logo(), h('h2', {}, 'Ersteinrichtung – Administrator anlegen'),
     h('label', { class: 'field' }, 'Anzeigename', f.displayName),
     h('label', { class: 'field' }, 'Benutzername', f.username),
@@ -45,7 +45,7 @@ async function renderTotpSetup() {
     e.preventDefault(); err.textContent = ''; btn.disabled = true;
     try { await post('/api/me/totp/enable', { token: code.value }); location.reload(); } catch (e2) { err.textContent = e2.message; btn.disabled = false; code.select(); }
   };
-  root.replaceChildren(h('div', { class: 'auth' }, h('form', { class: 'auth-card stack', onsubmit: submit, style: { width: 'min(440px, 92vw)' } },
+  root.replaceChildren(h('div', { class: 'auth' }, themeToggle('auth-theme'), h('form', { class: 'auth-card stack', onsubmit: submit, style: { width: 'min(440px, 92vw)' } },
     logo(), h('h2', { style: { marginBottom: '4px' } }, 'Zwei-Faktor-Anmeldung einrichten'),
     h('div', { class: 'small muted', style: { textAlign: 'center' } }, state.me.isAdmin
       ? 'Für Administratoren ist die Zwei-Faktor-Anmeldung Pflicht. Richte sie jetzt einmalig ein.'
@@ -80,7 +80,7 @@ function renderLogin() {
       location.reload();
     } catch (e2) { err.textContent = e2.message; btn.disabled = false; }
   };
-  root.replaceChildren(h('div', { class: 'auth' }, h('form', { class: 'auth-card stack', onsubmit: submit },
+  root.replaceChildren(h('div', { class: 'auth' }, themeToggle('auth-theme'), h('form', { class: 'auth-card stack', onsubmit: submit },
     logo(), h('h2', {}, 'Melde dich an, um fortzufahren'),
     h('label', { class: 'field' }, state.ldap ? 'Benutzername (Windows-Anmeldung oder lokales Konto)' : 'Benutzername', user),
     h('label', { class: 'field' }, 'Passwort', pass),
@@ -115,9 +115,12 @@ async function startApp() {
   ]) }, avatar(state.me.displayName || state.me.username));
   meBtn.firstChild.style.background = '';
 
+  const themeBtn = themeToggle();
+
   root.replaceChildren(h('div', { class: 'app' },
     h('header', { class: 'topbar' }, logo(), h('nav', { class: 'apps' }, tabs.mail, tabs.calendar),
       h('div', { class: 'search' }, icon('search'), search),
+      themeBtn,
       h('button', { class: 'icon-btn', title: 'Einstellungen', onclick: () => openSettings() }, icon('gear')), meBtn),
     viewBox));
 
