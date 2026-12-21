@@ -33,8 +33,29 @@ if (process.env.TLS_INSECURE === '1') {
   console.warn('[sicherheit] ==================================================================');
 }
 app.disable('x-powered-by');
-app.use(express.json({ limit: '30mb' }));
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: Number(process.env.MAX_ATTACHMENT_MB || 25) * 1024 * 1024 } });
+// Größengrenzen: JSON standardmäßig klein (auch für Anfragen ohne Anmeldung wie /api/login),
+// größer nur dort, wo HTML mit eingebetteten Bildern gespeichert wird (Signaturen, Abwesenheitsnotiz).
+const MB = 1024 * 1024;
+const MAX_ATTACHMENT_MB = Number(process.env.MAX_ATTACHMENT_MB || 25);
+const MAX_ATTACHMENT_FILES = Number(process.env.MAX_ATTACHMENT_FILES || 20);
+const jsonSmall = express.json({ limit: '100kb' });
+const jsonLarge = express.json({ limit: '5mb' });
+const LARGE_JSON = /^\/api\/(signatures(\/\d+)?|accounts\/\d+\/autoreply)$/;
+// Die großen Routen lesen ihren Inhalt erst nach der Anmeldeprüfung (jsonLarge direkt an der Route)
+app.use((req, res, next) => (LARGE_JSON.test(req.path) ? next() : jsonSmall(req, res, next)));
+// Uploads liegen im Arbeitsspeicher. Darum: Anzahl der Dateien begrenzen und die Gesamtgröße schon
+// vor dem Einlesen am Content-Length-Header prüfen (Anhänge insgesamt + 10 MB für den Text mit eingebetteten Bildern).
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_ATTACHMENT_MB * MB, files: MAX_ATTACHMENT_FILES, fields: 5, fieldSize: 10 * MB, parts: MAX_ATTACHMENT_FILES + 5 } });
+const imageUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 300 * 1024, files: 1, fields: 0 } });
+function limitUpload(maxBytes, tooLarge = `Die Anhänge sind zusammen zu groß (höchstens ${MAX_ATTACHMENT_MB} MB).`) {
+  return (req, res, next) => {
+    const len = Number(req.headers['content-length']);
+    if (!req.headers['content-length'] || !Number.isFinite(len)) return res.status(411).json({ error: 'Die Größe der Anfrage fehlt.' });
+    if (len > maxBytes) { res.setHeader('Connection', 'close'); return res.status(413).json({ error: tooLarge }); }
+    next();
+  };
+}
+const mailUpload = [limitUpload((MAX_ATTACHMENT_MB + 10) * MB), upload.array('files', MAX_ATTACHMENT_FILES)];
 
 // ---------- Sicherheits-Header ----------
 app.use((req, res, next) => {
@@ -456,13 +477,13 @@ app.post('/api/accounts/:id/messages/archive', auth, wrap(async (req, res) => {
 }));
 
 // Senden & Entwürfe (multipart: Feld "data" = JSON, Dateien = "files")
-app.post('/api/accounts/:id/send', auth, upload.array('files'), wrap(async (req, res) => {
+app.post('/api/accounts/:id/send', auth, ...mailUpload, wrap(async (req, res) => {
   const data = JSON.parse(req.body.data || '{}');
   if (![...(data.to || []), ...(data.cc || []), ...(data.bcc || [])].length) throw bad('Bitte mindestens einen Empfänger angeben.');
   await smtp.sendMail(acc(req), data, req.files);
   res.json({ ok: true });
 }));
-app.post('/api/accounts/:id/draft', auth, upload.array('files'), wrap(async (req, res) => {
+app.post('/api/accounts/:id/draft', auth, ...mailUpload, wrap(async (req, res) => {
   res.json(await smtp.saveDraft(acc(req), JSON.parse(req.body.data || '{}'), req.files));
 }));
 
@@ -474,11 +495,11 @@ app.get('/api/recipients', auth, (req, res) => {
 
 // ---------- Signaturen ----------
 app.get('/api/signatures', auth, (req, res) => res.json(db.prepare('SELECT id, name, html FROM signatures WHERE user_id = ? ORDER BY name').all(req.user.id)));
-app.post('/api/signatures', auth, (req, res) => {
+app.post('/api/signatures', auth, jsonLarge, (req, res) => {
   const r = db.prepare('INSERT INTO signatures (user_id, name, html) VALUES (?, ?, ?)').run(req.user.id, req.body?.name || 'Signatur', req.body?.html || '');
   res.json({ id: r.lastInsertRowid });
 });
-app.put('/api/signatures/:id', auth, (req, res) => {
+app.put('/api/signatures/:id', auth, jsonLarge, (req, res) => {
   db.prepare('UPDATE signatures SET name = ?, html = ? WHERE id = ? AND user_id = ?').run(req.body?.name || 'Signatur', req.body?.html || '', req.params.id, req.user.id);
   res.json({ ok: true });
 });
@@ -489,9 +510,8 @@ app.delete('/api/signatures/:id', auth, (req, res) => {
   res.json({ ok: true });
 });
 // Bilder für Signaturen (Logo) werden als data-URL eingebettet – Upload liefert die data-URL zurück
-app.post('/api/signatures/image', auth, upload.single('file'), (req, res) => {
+app.post('/api/signatures/image', auth, limitUpload(400 * 1024, 'Das Bild ist zu groß (max. 300 KB) – für Signaturen bitte verkleinern.'), imageUpload.single('file'), (req, res) => {
   if (!req.file || !/^image\/(png|jpe?g|gif|webp|svg\+xml)$/.test(req.file.mimetype)) throw bad('Bitte ein Bild (PNG, JPG, GIF, WebP) hochladen.');
-  if (req.file.size > 300 * 1024) throw bad('Das Bild ist zu groß (max. 300 KB) – für Signaturen bitte verkleinern.');
   res.json({ url: `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}` });
 });
 
@@ -502,7 +522,7 @@ app.get('/api/accounts/:id/autoreply', auth, (req, res) => {
     || { enabled: 0, start_at: null, end_at: null, subject: 'Abwesenheitsnotiz', html: '' };
   res.json({ ...r, enabled: !!r.enabled, active: isActive(r) });
 });
-app.put('/api/accounts/:id/autoreply', auth, (req, res) => {
+app.put('/api/accounts/:id/autoreply', auth, jsonLarge, (req, res) => {
   const a = acc(req);
   const { enabled, start_at, end_at, subject, html } = req.body || {};
   if (enabled && !String(html || '').replace(/<[^>]+>/g, '').trim()) throw bad('Bitte einen Text für die Abwesenheitsnotiz eingeben.');
@@ -572,9 +592,16 @@ app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile(path.join(ROOT, 'public/ind
 
 // ---------- Fehlerbehandlung ----------
 app.use((err, req, res, next) => {
-  const status = err.status || (err.code === 'LIMIT_FILE_SIZE' ? 413 : 500);
+  const LIMITS = {
+    LIMIT_FILE_SIZE: req.path === '/api/signatures/image' ? 'Das Bild ist zu groß (max. 300 KB) – für Signaturen bitte verkleinern.' : `Ein Anhang ist zu groß (höchstens ${MAX_ATTACHMENT_MB} MB).`,
+    LIMIT_FILE_COUNT: `Zu viele Anhänge (höchstens ${MAX_ATTACHMENT_FILES}).`,
+    LIMIT_FIELD_VALUE: 'Der Text der Nachricht ist zu groß – bitte weniger oder kleinere eingebettete Bilder verwenden.',
+    LIMIT_PART_COUNT: 'Die Anfrage enthält zu viele Teile.', LIMIT_FIELD_COUNT: 'Die Anfrage enthält zu viele Felder.', LIMIT_UNEXPECTED_FILE: 'Unerwartete Datei in der Anfrage.',
+  };
+  const limitMsg = LIMITS[err.code] || (err.type === 'entity.too.large' ? 'Die Anfrage ist zu groß.' : err.type === 'entity.parse.failed' ? 'Ungültige Anfrage.' : null);
+  const status = err.status || (err.code === 'LIMIT_FILE_SIZE' ? 413 : err.code?.startsWith?.('LIMIT_') ? 400 : 500);
   if (status >= 500) console.error('[fehler]', req.method, req.path, err.detail || err.message);
-  const msg = err.code === 'LIMIT_FILE_SIZE' ? 'Anhang zu groß.' : status >= 500 && !err.status ? 'Interner Fehler – Details im Container-Log.' : err.message;
+  const msg = limitMsg || (status >= 500 && !err.status ? 'Interner Fehler – Details im Container-Log.' : err.message);
   res.status(status).json({ error: msg });
 });
 
