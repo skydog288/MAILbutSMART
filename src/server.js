@@ -211,14 +211,45 @@ function throttle(ip, username) {
 }
 const clearAttempts = (ip, username) => db.prepare('DELETE FROM login_attempts WHERE key IN (?, ?)').run(`ipuser|${ip}|${username}`, `user|${username}`);
 
-app.get('/api/setup-status', (req, res) => res.json({ needsSetup: db.prepare('SELECT COUNT(*) n FROM users').get().n === 0, ldap: ldap.getConfig().enabled }));
+// Ersteinrichtung nur mit Einrichtungscode: Er steht beim Start im Container-Log (oder kommt aus SETUP_TOKEN).
+// Ohne ihn könnte jeder, der die Seite vor dir öffnet, sich selbst zum Administrator machen.
+const needsSetup = () => db.prepare('SELECT COUNT(*) n FROM users').get().n === 0;
+const normToken = (t) => String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+let setupToken = null;
+function announceSetupToken() {
+  if (!needsSetup()) return;
+  if (process.env.SETUP_TOKEN) {
+    if (normToken(process.env.SETUP_TOKEN).length < 12) { console.error('[sicherheit] SETUP_TOKEN ist zu kurz (mindestens 12 Buchstaben/Ziffern).'); process.exit(1); }
+    setupToken = normToken(process.env.SETUP_TOKEN);
+    console.log('[einrichtung] Ersteinrichtung offen – Einrichtungscode ist der Wert von SETUP_TOKEN.');
+    return;
+  }
+  const ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // ohne 0/O und 1/I
+  const raw = Array.from(crypto.randomBytes(16), (b) => ALPHA[b % 32]).join('');
+  setupToken = raw;
+  console.log('[einrichtung] ==================================================================');
+  console.log(`[einrichtung] Einrichtungscode: ${raw.match(/.{4}/g).join('-')}`);
+  console.log('[einrichtung] Wird bei der Ersteinrichtung abgefragt und gilt bis zum nächsten Neustart.');
+  console.log('[einrichtung] ==================================================================');
+}
+
+app.get('/api/setup-status', (req, res) => res.json({ needsSetup: needsSetup(), ldap: ldap.getConfig().enabled }));
 
 app.post('/api/setup', wrap(async (req, res) => {
-  if (db.prepare('SELECT COUNT(*) n FROM users').get().n > 0) throw bad('Bereits eingerichtet', 409);
+  if (!needsSetup()) throw bad('Bereits eingerichtet', 409);
+  throttle(req.ip, '#setup');
+  const given = Buffer.from(normToken(req.body?.setupToken));
+  const want = Buffer.from(setupToken || '');
+  if (!setupToken || given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
+    console.warn(`[sicherheit] Ersteinrichtung mit falschem Einrichtungscode von ${req.ip}`);
+    throw bad('Der Einrichtungscode ist falsch. Er steht im Container-Log (docker logs mailbutsmart).', 403);
+  }
   const { username, password, displayName } = req.body || {};
   if (!username) throw bad('Benutzername angeben.');
   await checkPassword(password);
   const r = db.prepare('INSERT INTO users (username, display_name, password_hash, is_admin) VALUES (?, ?, ?, 1)').run(username.trim(), displayName || username, bcrypt.hashSync(password, 12));
+  setupToken = null;
+  console.log(`[einrichtung] Administrator ${username.trim()} angelegt – Ersteinrichtung abgeschlossen.`);
   setSession(req, res, r.lastInsertRowid);
   res.json({ ok: true });
 }));
@@ -644,6 +675,7 @@ app.use((err, req, res, next) => {
 
 app.listen(PORT, () => {
   console.log(`MAILbutSMART läuft auf Port ${PORT}`);
+  announceSetupToken();
   startAutoreply();
   startBackups();
 });
