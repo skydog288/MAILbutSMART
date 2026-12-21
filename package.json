@@ -20,6 +20,7 @@
     "otplib": "^13.6.0",
     "qrcode": "^1.5.4",
     "sanitize-html": "^2.19.0",
+    "selfsigned": "^5.5.0",
     "tsdav": "^2.5.2"
   },
   "devDependencies": {

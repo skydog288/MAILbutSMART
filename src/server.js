@@ -15,6 +15,7 @@ import * as cal from './calendar.js';
 import { startAutoreply, isActive } from './autoreply.js';
 import { startBackups } from './backup.js';
 import * as netguard from './netguard.js';
+import * as access from './access.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -36,30 +37,9 @@ if (process.env.TLS_INSECURE === '1') {
 }
 app.disable('x-powered-by');
 
-// ONLY_VIA_PROXY=1: Anfragen nur vom Reverse Proxy (TRUST_PROXY) annehmen. Sonst erreicht jedes Gerät im LAN
-// die Anmeldeseite unverschlüsselt per http://<container-ip>:8080 – Passwörter gingen im Klartext durchs Netz.
-const ONLY_VIA_PROXY = process.env.ONLY_VIA_PROXY === '1';
-if (ONLY_VIA_PROXY && !process.env.TRUST_PROXY) {
-  console.error('[sicherheit] ONLY_VIA_PROXY=1 braucht TRUST_PROXY mit der IP des Reverse Proxys (Node64).');
-  process.exit(1);
-}
-if (ONLY_VIA_PROXY) {
-  const fromProxy = app.get('trust proxy fn');
-  const logged = new Map(); // je Adresse höchstens eine Log-Zeile pro Stunde
-  app.use((req, res, next) => {
-    const addr = req.socket.remoteAddress;
-    if (req.path === '/api/health' || fromProxy(addr, 0)) return next();
-    if (!(Date.now() - (logged.get(addr) || 0) < 3600_000)) {
-      if (logged.size > 1000) logged.clear();
-      logged.set(addr, Date.now());
-      console.warn(`[sicherheit] Direkter Zugriff von ${addr} abgewiesen (ONLY_VIA_PROXY=1).`);
-    }
-    res.status(403);
-    if (req.path.startsWith('/api/')) return res.json({ error: 'Bitte MAILbutSMART über die HTTPS-Adresse aufrufen.' });
-    res.type('html').send('<!doctype html><meta charset="utf-8"><title>MAILbutSMART</title><body style="font-family:system-ui,sans-serif;padding:40px">'
-      + '<h2>Direkter Zugriff gesperrt</h2><p>Bitte MAILbutSMART über die HTTPS-Adresse aufrufen (z.&nbsp;B. https://mail.itbutsmart.de).</p></body>');
-  });
-}
+// Zugriffsmodus (ACCESS_MODE: open/local/proxy) und lokaler HTTPS-Port – siehe src/access.js
+access.checkConfig();
+app.use(access.middleware(app));
 // Größengrenzen: JSON standardmäßig klein (auch für Anfragen ohne Anmeldung wie /api/login),
 // größer nur dort, wo HTML mit eingebetteten Bildern gespeichert wird (Signaturen, Abwesenheitsnotiz).
 const MB = 1024 * 1024;
@@ -106,8 +86,9 @@ app.use((req, res, next) => {
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-  // HSTS nur, wenn die Anfrage per HTTPS kam (hinter Node64: X-Forwarded-Proto) – sonst würde HTTP-Zugriff im LAN gesperrt
-  if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  // HSTS nur, wenn die Anfrage per HTTPS über den Reverse Proxy kam (X-Forwarded-Proto). Nicht beim lokalen HTTPS-Port:
+  // Mit selbst signiertem Zertifikat ließe sich die Warnung des Browsers sonst nicht mehr wegklicken.
+  if (req.secure && !req.socket.encrypted) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data:; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'");
   next();
 });
@@ -704,6 +685,7 @@ app.use((err, req, res, next) => {
   res.status(status).json({ error: msg });
 });
 
+access.startHttps(app);
 app.listen(PORT, () => {
   console.log(`MAILbutSMART läuft auf Port ${PORT}`);
   announceSetupToken();
