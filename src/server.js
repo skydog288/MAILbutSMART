@@ -13,6 +13,7 @@ import * as imap from './imap.js';
 import * as smtp from './smtp.js';
 import * as cal from './calendar.js';
 import { startAutoreply, isActive } from './autoreply.js';
+import { startBackups } from './backup.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -608,4 +609,5 @@ app.use((err, req, res, next) => {
 app.listen(PORT, () => {
   console.log(`MAILbutSMART läuft auf Port ${PORT}`);
   startAutoreply();
+  startBackups();
 });
