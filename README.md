@@ -71,7 +71,7 @@ Zwei Designs: dunkles ITbutSMART-Navy oder helles Blau/Weiß im Outlook-Stil –
 1. Den Ordner auf den Docker-Host kopieren, z. B. nach `/volume1/docker/mailbutsmart`.
 2. In Dockhand einen neuen Stack aus `compose.yaml` anlegen, oder im Ordner ausführen:
    ```bash
-   docker compose up -d --build
+   docker compose up -d
    ```
 3. MAILbutSMART im LAN über `http://192.168.111.48:8080` aufrufen (leitet auf `https://192.168.111.48:8443` um, siehe
    „Zugriff“ unten) oder über Node64. Beim ersten Start legst du den Administrator an. Dafür fragt die Seite nach dem **Einrichtungscode** – er steht im Container-Log
@@ -99,9 +99,9 @@ Image-Tags:
 | `1.2.0` | genau diese Version – für Updates von Hand |
 | `latest` | immer das neueste Release, auch eine künftige Version 2 mit größeren Änderungen |
 
-Umstellen vom selbst gebauten Image: in `compose.yaml` die Zeilen `build: .` und `image: mailbutsmart:latest` durch
-`image: ghcr.io/skydog288/mailbutsmart:1` ersetzen, dann `docker compose pull && docker compose up -d`. Das Volume bleibt,
-die Daten auch. Die laufende Version steht im Container-Log und für Admins unten in den Einstellungen.
+`compose.yaml` nutzt das Image `ghcr.io/skydog288/mailbutsmart:1`. Update: `docker compose pull && docker compose up -d`
+(in Dockhand: Stack neu laden mit „Pull“). Das Volume bleibt, die Daten auch. Wer vorher selbst gebaut hat
+(`build: .`), stellt genauso um – nur die neue `compose.yaml` übernehmen. Die laufende Version steht im Container-Log und für Admins unten in den Einstellungen.
 Zurück auf eine ältere Version: das Tag auf z. B. `1.1.0` setzen – vorher mit `docker exec mailbutsmart node src/backup.js` sichern.
 
 Neue Version veröffentlichen: in `package.json` die Version erhöhen (der Release-Workflow bricht ab, wenn Tag und
@@ -109,8 +109,7 @@ Neue Version veröffentlichen: in `package.json` die Version erhöhen (der Relea
 ```bash
 git tag v1.2.0 && git push origin v1.2.0
 ```
-Beim allerersten Release ist das Paket auf GitHub privat: einmal unter *Packages → mailbutsmart → Package settings*
-die Sichtbarkeit auf „Public“ stellen, sonst braucht der Docker-Host ein `docker login ghcr.io`.
+Das Image ist öffentlich, der Docker-Host braucht kein `docker login`.
 ### Zugriff: über Node64 oder direkt im LAN
 
 `ACCESS_MODE` legt fest, wer den Container direkt erreichen darf:
@@ -176,10 +175,10 @@ docker exec mailbutsmart node src/backup.js
 ### Rücksicherung
 
 1. Container stoppen: `docker stop mailbutsmart`
-2. Gewünschte Sicherung zurückkopieren (Dateiname anpassen, `ls` zeigt die vorhandenen; mit dem fertigen Image
-   statt `mailbutsmart:latest` z. B. `ghcr.io/skydog288/mailbutsmart:1`):
+2. Gewünschte Sicherung zurückkopieren (Dateiname anpassen, `ls` zeigt die vorhandenen; wer selbst baut,
+   nimmt `mailbutsmart:latest` als Image):
    ```bash
-   docker run --rm --user node -v mailbutsmart-data:/data --entrypoint sh mailbutsmart:latest -c \
+   docker run --rm --user node -v mailbutsmart-data:/data --entrypoint sh ghcr.io/skydog288/mailbutsmart:1 -c \
      'ls /data/backup && cp /data/backup/mailbutsmart-20261221-031500.db /data/mailbutsmart.db && rm -f /data/mailbutsmart.db-wal /data/mailbutsmart.db-shm'
    ```
 3. Container starten: `docker start mailbutsmart`
