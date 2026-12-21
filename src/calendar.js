@@ -197,32 +197,286 @@ export async function createEvent(userId, calId, ev) {
   if (r && r.ok === false) { const e = new Error(`Termin konnte nicht gespeichert werden (${r.status})`); e.status = 502; throw e; }
 }
 
-export async function updateEvent(userId, id, ev) {
-  if (id.startsWith('local:')) {
-    const row = db.prepare('SELECT * FROM local_events WHERE id = ? AND user_id = ?').get(id.slice(6), userId);
-    if (!row) { const e = new Error('Termin nicht gefunden'); e.status = 404; throw e; }
-    if (ev.calendarId && ev.calendarId !== 'local') { await createEvent(userId, ev.calendarId, { ...ev, uid: row.uid }); db.prepare('DELETE FROM local_events WHERE id = ?').run(row.id); return; }
-    db.prepare('UPDATE local_events SET ics = ? WHERE id = ?').run(buildIcs(ev, row.uid), row.id);
-    return;
+// ---------- Termin ändern / löschen ----------
+// Bestehende Termine werden NICHT neu erzeugt, sondern im vorhandenen iCal angepasst. So bleiben Teilnehmer,
+// Organisator, Ausnahmen (EXDATE, geänderte Einzeltermine), UNTIL/COUNT/BYDAY und alles Weitere erhalten.
+const fail = (msg, status = 400) => Object.assign(new Error(msg), { status });
+const berlin = () => ICAL.TimezoneService.get('Europe/Berlin');
+const isZoned = (t) => !t.isDate && t.zone && t.zone !== ICAL.Timezone.utcTimezone && t.zone !== ICAL.Timezone.localTimezone && t.zone.tzid !== 'floating';
+const wallSec = (t) => Date.UTC(t.year, t.month - 1, t.day, t.isDate ? 0 : t.hour, t.isDate ? 0 : t.minute, t.isDate ? 0 : t.second) / 1000;
+const shifted = (t, sec) => { const c = t.clone(); if (sec) c.addDuration(ICAL.Duration.fromSeconds(sec)); return c; };
+
+// Formularwert (Ortszeit Europe/Berlin bzw. Datum) → ICAL.Time
+function formTime(s, allDay) {
+  const [date, time = '00:00'] = String(s || '').split('T');
+  const [year, month, day] = date.split('-').map(Number);
+  if (!year || !month || !day) throw fail('Ungültiges Datum');
+  if (allDay) return ICAL.Time.fromData({ year, month, day, isDate: true });
+  const [hour, minute] = time.split(':').map(Number);
+  return ICAL.Time.fromData({ year, month, day, hour: hour || 0, minute: minute || 0, second: 0, isDate: false }, berlin());
+}
+function formRange(ev) {
+  const start = formTime(ev.start, ev.allDay);
+  let end = formTime(ev.end || ev.start, ev.allDay);
+  if (ev.allDay) end = shifted(end, 86400); // DTEND ist bei ganztägigen Terminen exklusiv
+  if (end.compare(start) <= 0) end = shifted(start, ev.allDay ? 86400 : 3600);
+  return { start, end };
+}
+function setTime(comp, name, t) {
+  comp.removeAllProperties(name);
+  const p = new ICAL.Property(name);
+  p.resetType(t.isDate ? 'date' : 'date-time');
+  p.setValue(t);
+  if (isZoned(t)) p.setParameter('tzid', t.zone.tzid);
+  comp.addProperty(p);
+}
+function setTimes(v, start, end) {
+  v.removeAllProperties('duration');
+  setTime(v, 'dtstart', start);
+  setTime(v, 'dtend', end);
+}
+function ensureBerlin(vcal) {
+  if (!vcal.getAllSubcomponents('vtimezone').some((tz) => tz.getFirstPropertyValue('tzid') === 'Europe/Berlin')) {
+    vcal.addSubcomponent(new ICAL.Component(ICAL.parse(VTIMEZONE_BERLIN)));
   }
-  const [calId, urlB64, etag] = id.split('|');
-  const { dav } = await resolveCalendar(userId, calId);
-  const url = unb64(urlB64);
-  const uid = ev.uid || crypto.randomUUID();
-  if (ev.calendarId && ev.calendarId !== calId) {
-    await createEvent(userId, ev.calendarId, { ...ev, uid });
-    await dav.client.deleteCalendarObject({ calendarObject: { url, etag } });
-    return;
-  }
-  const r = await dav.client.updateCalendarObject({ calendarObject: { url, etag, data: buildIcs(ev, uid) } });
-  if (r && r.ok === false) { const e = new Error(r.status === 412 ? 'Der Termin wurde zwischenzeitlich geändert – bitte neu laden.' : `Speichern fehlgeschlagen (${r.status})`); e.status = 409; throw e; }
+}
+function setText(v, name, value) {
+  if (value === undefined) return;
+  if (value === '' || value == null) v.removeAllProperties(name);
+  else v.updatePropertyWithValue(name, String(value));
+}
+function currentReminder(v) {
+  const t = v.getFirstSubcomponent('valarm')?.getFirstPropertyValue('trigger');
+  return t && typeof t.toSeconds === 'function' ? Math.round(-t.toSeconds() / 60) : null;
+}
+function setReminder(v, reminder, title) {
+  if (reminder === undefined) return;
+  const want = reminder === '' || reminder == null || Number(reminder) < 0 ? null : Number(reminder);
+  if (want === currentReminder(v)) return; // unverändert → Erinnerungen (auch weitere) so lassen
+  for (const a of v.getAllSubcomponents('valarm')) v.removeSubcomponent(a);
+  if (want == null) return;
+  const a = new ICAL.Component('valarm');
+  a.addPropertyWithValue('action', 'DISPLAY');
+  a.addPropertyWithValue('description', title || 'Erinnerung');
+  a.addPropertyWithValue('trigger', ICAL.Duration.fromSeconds(-want * 60));
+  v.addSubcomponent(a);
+}
+function touch(v) {
+  const now = ICAL.Time.fromJSDate(new Date(), true);
+  v.updatePropertyWithValue('dtstamp', now);
+  v.updatePropertyWithValue('last-modified', now);
+  v.updatePropertyWithValue('sequence', (Number(v.getFirstPropertyValue('sequence')) || 0) + 1);
+}
+function applyFields(v, ev) {
+  if (ev.title !== undefined) v.updatePropertyWithValue('summary', ev.title || '(Ohne Titel)');
+  setText(v, 'location', ev.location);
+  setText(v, 'description', ev.description);
+  setReminder(v, ev.reminder, ev.title);
+  touch(v);
 }
 
-export async function deleteEvent(userId, id) {
-  if (id.startsWith('local:')) { db.prepare('DELETE FROM local_events WHERE id = ? AND user_id = ?').run(id.slice(6), userId); return; }
-  const [calId, urlB64, etag] = id.split('|');
-  const { dav } = await resolveCalendar(userId, calId);
-  await dav.client.deleteCalendarObject({ calendarObject: { url: unb64(urlB64), etag } });
+function parseObject(ics) {
+  let vcal;
+  try { vcal = new ICAL.Component(ICAL.parse(ics)); } catch { throw fail('Der Termin ist beschädigt und kann nicht bearbeitet werden.', 422); }
+  registerTimezones(vcal);
+  const vevents = vcal.getAllSubcomponents('vevent');
+  const master = vevents.find((v) => !v.hasProperty('recurrence-id')) || vevents[0];
+  if (!master) throw fail('Kein Termin gefunden', 404);
+  const uid = master.getFirstPropertyValue('uid');
+  const exceptions = vevents.filter((v) => v !== master && v.hasProperty('recurrence-id') && v.getFirstPropertyValue('uid') === uid);
+  const event = new ICAL.Event(master);
+  for (const ex of exceptions) event.relateException(ex);
+  return { vcal, master, exceptions, event, uid };
+}
+
+// Vorkommen einer Serie über den Wert finden, den expand() als "occurrence" geliefert hat
+function findOccurrence(event, occurrence) {
+  if (!occurrence) throw fail('Das Vorkommen der Serie fehlt.');
+  const it = event.iterator();
+  let next, n = 0;
+  while ((next = it.next()) && n++ < 50000) {
+    const s = next.toString();
+    if (s === occurrence) return next;
+    if (s.slice(0, 10) > String(occurrence).slice(0, 10) && n > 1) break;
+  }
+  throw fail('Dieses Vorkommen der Serie gibt es nicht mehr – bitte neu laden.', 409);
+}
+
+// Alle Zeitangaben, die sich auf Vorkommen beziehen, um sec verschieben (wenn die Serie verschoben wird)
+function shiftInstances(parsed, sec) {
+  if (!sec) return;
+  for (const name of ['exdate', 'rdate']) {
+    for (const p of parsed.master.getAllProperties(name)) {
+      const vals = p.getValues().map((t) => (t && typeof t.clone === 'function' ? shifted(t, sec) : t));
+      p.setValues(vals);
+    }
+  }
+  for (const ex of parsed.exceptions) {
+    const p = ex.getFirstProperty('recurrence-id');
+    p.setValue(shifted(p.getFirstValue(), sec));
+  }
+}
+
+// Wird eine Serie auf andere Tage verschoben, die Tagesregeln (BYDAY, BYMONTHDAY, BYMONTH) mitziehen –
+// sonst passt z. B. „jeden Dienstag“ nicht mehr zum neuen Beginn am Mittwoch.
+const WEEKDAYS = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+function shiftRuleDays(master, oldStart, newStart) {
+  const days = Math.round((Date.UTC(newStart.year, newStart.month - 1, newStart.day) - Date.UTC(oldStart.year, oldStart.month - 1, oldStart.day)) / 86400_000);
+  const r = master.getFirstPropertyValue('rrule');
+  if (!days || !r?.parts) return;
+  const parts = { ...r.parts };
+  if (parts.BYDAY) {
+    parts.BYDAY = parts.BYDAY.map((d) => {
+      const m = /^([+-]?\d*)(SU|MO|TU|WE|TH|FR|SA)$/.exec(String(d));
+      if (!m) return d;
+      if (m[1] && Math.abs(days) >= 7) return d; // „2. Dienstag“: Ordinalzahl nicht über Wochen hinweg umrechnen
+      return m[1] + WEEKDAYS[(((WEEKDAYS.indexOf(m[2]) + days) % 7) + 7) % 7];
+    });
+  }
+  if (parts.BYMONTHDAY) {
+    const moved = parts.BYMONTHDAY.map((d) => Number(d) + days);
+    if (moved.every((d) => d >= 1 && d <= 31)) parts.BYMONTHDAY = moved; else delete parts.BYMONTHDAY;
+  }
+  if (parts.BYMONTH && newStart.month !== oldStart.month) { delete parts.BYMONTH; delete parts.BYMONTHDAY; }
+  r.parts = parts;
+  master.updatePropertyWithValue('rrule', r);
+}
+
+const FREQ = { daily: 'DAILY', weekly: 'WEEKLY', monthly: 'MONTHLY', yearly: 'YEARLY' };
+function applyRepeat(parsed, ev) {
+  if (ev.repeat === undefined) return;
+  const { master, vcal } = parsed;
+  const want = FREQ[ev.repeat] || null;
+  const cur = master.getFirstPropertyValue('rrule');
+  if ((cur?.freq || null) === want) return; // unverändert → RRULE mit allen Details behalten
+  if (!want) {
+    // Wiederholung entfernt: nur der erste Termin bleibt
+    for (const n of ['rrule', 'rdate', 'exdate']) master.removeAllProperties(n);
+    for (const ex of parsed.exceptions) vcal.removeSubcomponent(ex);
+    return;
+  }
+  const r = cur ? new ICAL.Recur({ freq: want, interval: cur.interval, until: cur.until, count: cur.count, wkst: cur.wkst }) : new ICAL.Recur({ freq: want });
+  master.updatePropertyWithValue('rrule', r);
+}
+
+function patchSeries(parsed, ev, occurrence) {
+  const { master, event } = parsed;
+  const { start, end } = formRange(ev);
+  if (!event.isRecurring()) {
+    setTimes(master, start, end);
+  } else {
+    // Bezug ist die angezeigte Zeit des Vorkommens (bei einer Ausnahme deren eigene Zeit, nicht die ursprüngliche)
+    const occ = occurrence ? event.getOccurrenceDetails(findOccurrence(event, occurrence)).startDate : event.startDate;
+    const oldStart = event.startDate;
+    const dur = ev.allDay ? wallSec(end) - wallSec(start) : end.toUnixTime() - start.toUnixTime();
+    if (!!ev.allDay === !!oldStart.isDate) {
+      // Verschiebung des bearbeiteten Vorkommens auf die ganze Serie übertragen (in deren Zeitzone)
+      const ns = !ev.allDay && !occ.isDate && occ.zone && occ.zone !== ICAL.Timezone.localTimezone && occ.zone.tzid !== 'floating' ? start.convertToZone(occ.zone) : start;
+      const delta = wallSec(ns) - wallSec(occ);
+      const s = shifted(oldStart, delta);
+      setTimes(master, s, shifted(s, dur));
+      shiftRuleDays(master, oldStart, s);
+      shiftInstances(parsed, delta);
+    } else {
+      // Wechsel ganztägig ⇄ mit Uhrzeit: Serienbeginn behalten, Uhrzeit aus dem Formular
+      const base = isZoned(oldStart) ? oldStart.convertToZone(berlin()) : oldStart;
+      const s = ev.allDay
+        ? ICAL.Time.fromData({ year: base.year, month: base.month, day: base.day, isDate: true })
+        : ICAL.Time.fromData({ year: base.year, month: base.month, day: base.day, hour: start.hour, minute: start.minute, second: 0, isDate: false }, berlin());
+      setTimes(master, s, shifted(s, dur));
+    }
+  }
+  applyRepeat(parsed, ev);
+  applyFields(master, ev);
+}
+
+function patchOccurrence(parsed, ev, occurrence) {
+  const { vcal, master, event } = parsed;
+  if (!event.isRecurring()) return patchSeries(parsed, ev);
+  const occ = findOccurrence(event, occurrence);
+  let ex = parsed.exceptions.find((x) => x.getFirstPropertyValue('recurrence-id').compare(occ) === 0);
+  if (!ex) {
+    ex = new ICAL.Component(JSON.parse(JSON.stringify(master.toJSON())));
+    for (const n of ['rrule', 'rdate', 'exdate', 'exrule', 'recurrence-id']) ex.removeAllProperties(n);
+    setTime(ex, 'recurrence-id', occ);
+    vcal.addSubcomponent(ex);
+  }
+  const { start, end } = formRange(ev);
+  setTimes(ex, start, end);
+  applyFields(ex, ev);
+}
+
+function deleteOccurrence(parsed, occurrence) {
+  const { vcal, master, event } = parsed;
+  const occ = findOccurrence(event, occurrence);
+  const p = new ICAL.Property('exdate');
+  p.resetType(occ.isDate ? 'date' : 'date-time');
+  p.setValue(occ.clone());
+  if (isZoned(occ)) p.setParameter('tzid', occ.zone.tzid);
+  master.addProperty(p);
+  for (const ex of parsed.exceptions) if (ex.getFirstPropertyValue('recurrence-id').compare(occ) === 0) vcal.removeSubcomponent(ex);
+  touch(master);
+}
+
+// Termin laden: liefert iCal und Funktionen zum Speichern/Löschen am Ursprungsort
+async function loadObject(userId, id) {
+  if (String(id).startsWith('local:')) {
+    const row = db.prepare('SELECT * FROM local_events WHERE id = ? AND user_id = ?').get(String(id).slice(6), userId);
+    if (!row) throw fail('Termin nicht gefunden', 404);
+    return {
+      calId: 'local', ics: row.ics,
+      save: async (ics) => { db.prepare('UPDATE local_events SET ics = ? WHERE id = ?').run(ics, row.id); },
+      remove: async () => { db.prepare('DELETE FROM local_events WHERE id = ?').run(row.id); },
+    };
+  }
+  const [calId, urlB64, etag] = String(id).split('|');
+  const { dav, calendar } = await resolveCalendar(userId, calId);
+  const url = unb64(urlB64 || '');
+  const objs = await dav.client.fetchCalendarObjects({ calendar, objectUrls: [url], urlFilter: () => true });
+  const obj = objs.find((o) => o.data);
+  if (!obj) throw fail('Termin nicht gefunden – bitte neu laden.', 404);
+  const check = (r, what) => {
+    if (r && r.ok === false) throw fail(r.status === 412 ? 'Der Termin wurde zwischenzeitlich geändert – bitte neu laden.' : `${what} fehlgeschlagen (${r.status})`, r.status === 412 ? 409 : 502);
+  };
+  return {
+    calId, ics: obj.data,
+    save: async (ics) => check(await dav.client.updateCalendarObject({ calendarObject: { url, etag, data: ics } }), 'Speichern'),
+    remove: async () => check(await dav.client.deleteCalendarObject({ calendarObject: { url, etag } }), 'Löschen'),
+  };
+}
+
+// scope: 'series' (ganze Serie bzw. Einzeltermin) oder 'occurrence' (nur dieses Vorkommen)
+export async function updateEvent(userId, id, ev) {
+  const obj = await loadObject(userId, id);
+  const parsed = parseObject(obj.ics);
+  const move = ev.calendarId && ev.calendarId !== obj.calId;
+  if (ev.scope === 'occurrence') {
+    if (move) throw fail('Nur die ganze Serie kann in einen anderen Kalender verschoben werden.');
+    patchOccurrence(parsed, ev, ev.occurrence);
+  } else {
+    patchSeries(parsed, ev, ev.occurrence);
+  }
+  if (!ev.allDay) ensureBerlin(parsed.vcal);
+  const ics = parsed.vcal.toString();
+  if (move) {
+    await createEvent(userId, ev.calendarId, { uid: parsed.uid, ics });
+    await obj.remove();
+    return;
+  }
+  await obj.save(ics);
+}
+
+export async function deleteEvent(userId, id, { scope, occurrence } = {}) {
+  const obj = await loadObject(userId, id);
+  if (scope === 'occurrence') {
+    const parsed = parseObject(obj.ics);
+    if (parsed.event.isRecurring()) {
+      deleteOccurrence(parsed, occurrence);
+      await obj.save(parsed.vcal.toString());
+      return;
+    }
+  }
+  await obj.remove();
 }
 
 // Termin aus .ics-Anhang übernehmen

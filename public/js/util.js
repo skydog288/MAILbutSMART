@@ -234,6 +234,16 @@ export function confirmBox(text, { ok = 'OK', danger = false, title = 'Bitte bes
     setTimeout(() => okBtn.focus(), 30);
   });
 }
+// Auswahl zwischen mehreren Aktionen – liefert den Wert der gewählten Schaltfläche oder null (abgebrochen)
+export function choiceBox(text, choices, { title = 'Bitte auswählen' } = {}) {
+  return new Promise((resolve) => {
+    let done = false;
+    const pick = (v) => { done = true; d.close(); resolve(v); };
+    const btns = choices.map((c) => h('button', { class: `btn ${c.danger ? 'danger solid' : c.primary ? 'primary' : ''}`, onclick: () => pick(c.value) }, c.label));
+    const d = dialog({ title, body: h('div', { class: 'dialog-body' }, text), foot: [h('button', { class: 'btn', onclick: () => d.close(), style: { marginRight: 'auto' } }, 'Abbrechen'), ...btns], onClose: () => { if (!done) resolve(null); } });
+    setTimeout(() => btns[0]?.focus(), 30);
+  });
+}
 export function promptBox(title, label, value = '') {
   return new Promise((resolve) => {
     let done = false;

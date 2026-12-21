@@ -523,7 +523,7 @@ app.get('/api/calendar/events', auth, wrap(async (req, res) => {
 }));
 app.post('/api/calendar/events', auth, wrap(async (req, res) => { await cal.createEvent(req.user.id, req.body.calendarId || 'local', req.body); res.json({ ok: true }); }));
 app.post('/api/calendar/events/update', auth, wrap(async (req, res) => { await cal.updateEvent(req.user.id, req.body.id, req.body); res.json({ ok: true }); }));
-app.post('/api/calendar/events/delete', auth, wrap(async (req, res) => { await cal.deleteEvent(req.user.id, req.body.id); res.json({ ok: true }); }));
+app.post('/api/calendar/events/delete', auth, wrap(async (req, res) => { await cal.deleteEvent(req.user.id, req.body.id, { scope: req.body.scope, occurrence: req.body.occurrence }); res.json({ ok: true }); }));
 app.post('/api/calendar/import', auth, wrap(async (req, res) => {
   const { accountId, folder, uid, calendarId } = req.body;
   const a = imap.getAccount(accountId, req.user.id);
