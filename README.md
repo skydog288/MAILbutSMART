@@ -13,6 +13,7 @@
   <a href="https://github.com/skydog288/MAILbutSMART/releases/latest"><img src="https://img.shields.io/github/v/release/skydog288/MAILbutSMART?label=Version" alt="Version"></a>
   <a href="https://github.com/skydog288/MAILbutSMART/pkgs/container/mailbutsmart"><img src="https://img.shields.io/badge/Image-ghcr.io-blue?logo=docker&logoColor=white" alt="Docker-Image"></a>
   <img src="https://img.shields.io/badge/Plattform-amd64%20%7C%20arm64-lightgrey" alt="amd64 | arm64">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/Lizenz-MIT-green" alt="Lizenz: MIT"></a>
 </p>
 
 ![Posteingang im ITbutSMART-Design](docs/mail-navy.png)
@@ -42,6 +43,7 @@
 - [Einstellungen (Umgebungsvariablen)](#einstellungen-umgebungsvariablen)
 - [Tastenkürzel](#tastenkürzel)
 - [Entwicklung und Tests](#entwicklung-und-tests)
+- [Lizenz](#lizenz)
 
 ## Funktionen
 
@@ -98,6 +100,17 @@ Voraussetzung: Docker mit Compose (z. B. über Dockhand) und das macvlan-Netz `h
    anderes den Admin anlegen, der die Seite zufällig vor dir öffnet. Danach richtest du die Zwei-Faktor-Anmeldung ein – für Admins ist sie Pflicht.
 4. **Postfach hinzufügen** – unter **Einstellungen → Postfächer**. Für Hetzner genügen E-Mail-Adresse und Passwort.
 5. **Node64** – einen Proxy-Host auf `192.168.111.48:8080` anlegen.
+
+> [!NOTE]
+> Die `compose.yaml` ist auf das Homelab zugeschnitten (macvlan-Netz `homelab`, feste IP, Node64 als Reverse Proxy).
+> Ohne macvlan den Block `networks:` beim Dienst und am Ende der Datei entfernen und stattdessen Ports freigeben:
+> ```yaml
+>     ports:
+>       - "8080:8080"
+>       - "8443:8443"
+> ```
+> `TRUST_PROXY` auf die IP des eigenen Reverse Proxys setzen; ohne Reverse Proxy `ACCESS_MODE: local` lassen
+> und `TRUST_PROXY: loopback` eintragen.
 
 > [!TIP]
 > In Dockhand zeigt der Health-Check (`/api/health`), ob die Datenbank antwortet und `/data` beschreibbar ist.
@@ -398,3 +411,7 @@ docker build -t mailbutsmart:test . && bash test/docker-smoke.sh
 | `test/` | automatische Tests und Docker-Rauchtest |
 
 </details>
+
+## Lizenz
+
+Code: [MIT](LICENSE).

@@ -66,7 +66,7 @@ jobs:
           # sonst überschreibt die Aktion sie mit den (leeren) Angaben des Repositorys.
           labels: |
             org.opencontainers.image.description=Webmail im ITbutSMART-Design (IMAP, SMTP, CalDAV)
-            org.opencontainers.image.licenses=ISC
+            org.opencontainers.image.licenses=MIT
 
       - uses: docker/build-push-action@v6
         with:

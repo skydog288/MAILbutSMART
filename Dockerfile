@@ -12,7 +12,7 @@ ARG APP_VERSION
 LABEL org.opencontainers.image.title="MAILbutSMART" \
       org.opencontainers.image.description="Webmail im ITbutSMART-Design (IMAP, SMTP, CalDAV)" \
       org.opencontainers.image.source="https://github.com/skydog288/MAILbutSMART" \
-      org.opencontainers.image.licenses="ISC" \
+      org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${APP_VERSION}"
 ENV NODE_ENV=production DATA_DIR=/data PORT=8080 TZ=Europe/Berlin APP_VERSION=${APP_VERSION}
 WORKDIR /app
