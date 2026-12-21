@@ -13,6 +13,7 @@
   <a href="https://github.com/skydog288/MAILbutSMART/releases/latest"><img src="https://img.shields.io/github/v/release/skydog288/MAILbutSMART?label=Version" alt="Version"></a>
   <a href="https://github.com/skydog288/MAILbutSMART/pkgs/container/mailbutsmart"><img src="https://img.shields.io/badge/Image-ghcr.io-blue?logo=docker&logoColor=white" alt="Docker-Image"></a>
   <img src="https://img.shields.io/badge/Plattform-amd64%20%7C%20arm64-lightgrey" alt="amd64 | arm64">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/Lizenz-MIT-green" alt="Lizenz: MIT"></a>
 </p>
 
 ![Posteingang im ITbutSMART-Design](docs/mail-navy.png)
@@ -42,6 +43,7 @@
 - [Einstellungen (Umgebungsvariablen)](#einstellungen-umgebungsvariablen)
 - [Tastenkürzel](#tastenkürzel)
 - [Entwicklung und Tests](#entwicklung-und-tests)
+- [Lizenz](#lizenz)
 
 ## Funktionen
 
@@ -409,3 +411,7 @@ docker build -t mailbutsmart:test . && bash test/docker-smoke.sh
 | `test/` | automatische Tests und Docker-Rauchtest |
 
 </details>
+
+## Lizenz
+
+Code: [MIT](LICENSE).
