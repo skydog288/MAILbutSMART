@@ -57,6 +57,14 @@ Zwei Designs: dunkles ITbutSMART-Navy oder helles Blau/Weiß im Outlook-Stil –
 - Schutz vor Brute-Force (Zähler bleiben auch nach einem Neustart erhalten, Grenze je IP, je Benutzername und je Kombination) und CSRF
 - Abmeldung nach Inaktivität (Standard 12 Stunden); LDAP-Konten werden stündlich gegen das AD geprüft:
   deaktiviert, gelöscht oder aus der Zugriffsgruppe entfernt → Sitzung endet sofort. Ist der DC nicht erreichbar, bleibt die Sitzung bestehen
+- **Angemeldete Geräte** unter Einstellungen → Sicherheit: Browser, IP, Anmeldezeit und letzte Aktivität je Sitzung,
+  einzelne Geräte abmelden oder „Auf allen anderen Geräten abmelden“. Admins können einen Benutzer überall abmelden.
+  Mit der Sitzung endet auch die Live-Verbindung für neue Mails. Sitzungs-Tokens liegen nur als Hash in der Datenbank
+- **Protokoll** (Audit-Log, Einstellungen → Protokoll, nur Admins): Anmeldungen (auch fehlgeschlagene, mit Grund und IP),
+  Abmeldungen, Passwort- und 2FA-Änderungen, beendete Sitzungen, Postfach-/CalDAV-Verbindungen und alle Änderungen durch Admins.
+  Passwörter stehen nie im Protokoll; Einträge werden nach 365 Tagen gelöscht (`AUDIT_DAYS`)
+- Container gehärtet: schreibgeschütztes Dateisystem, keine Linux-Capabilities, `no-new-privileges`, Speicher- und Prozessgrenze,
+  begrenzte Log-Größe. `docker stop` beendet sauber: laufende Sendungen werden abgeschlossen, Verbindungen und Datenbank geschlossen
 
 ## Installation (Dockhand / docker compose)
 
@@ -74,6 +82,35 @@ Zwei Designs: dunkles ITbutSMART-Navy oder helles Blau/Weiß im Outlook-Stil –
 
 Der Container hängt im macvlan-Netz `homelab` mit der IP **192.168.111.48**.
 Für den Zugriff in Node64 einen Proxy-Host auf `192.168.111.48:8080` anlegen.
+
+Der Health-Check (`/api/health`) prüft, ob die Datenbank antwortet und `/data` beschreibbar ist – Dockhand zeigt den
+Container sonst als „unhealthy“. Die Antwort enthält keine Version und keine Interna.
+
+## Updates und Versionen
+
+Jede Version bekommt ein Git-Tag (z. B. `v1.2.0`). Daraus baut GitHub nach bestandenen Tests das Image für amd64 und arm64,
+legt es unter `ghcr.io/skydog288/mailbutsmart` ab und erstellt ein Release mit der Liste der Änderungen.
+Image-Tags:
+
+| Tag | bekommt |
+|---|---|
+| `1` | alle Updates der Version 1 (empfohlen) |
+| `1.2` | nur Fehlerbehebungen von 1.2 |
+| `1.2.0` | genau diese Version – für Updates von Hand |
+| `latest` | immer das neueste Release, auch eine künftige Version 2 mit größeren Änderungen |
+
+Umstellen vom selbst gebauten Image: in `compose.yaml` die Zeilen `build: .` und `image: mailbutsmart:latest` durch
+`image: ghcr.io/skydog288/mailbutsmart:1` ersetzen, dann `docker compose pull && docker compose up -d`. Das Volume bleibt,
+die Daten auch. Die laufende Version steht im Container-Log und für Admins unten in den Einstellungen.
+Zurück auf eine ältere Version: das Tag auf z. B. `1.1.0` setzen – vorher mit `docker exec mailbutsmart node src/backup.js` sichern.
+
+Neue Version veröffentlichen: in `package.json` die Version erhöhen (der Release-Workflow bricht ab, wenn Tag und
+`package.json` nicht zusammenpassen), mergen und das Tag setzen:
+```bash
+git tag v1.2.0 && git push origin v1.2.0
+```
+Beim allerersten Release ist das Paket auf GitHub privat: einmal unter *Packages → mailbutsmart → Package settings*
+die Sichtbarkeit auf „Public“ stellen, sonst braucht der Docker-Host ein `docker login ghcr.io`.
 ### Zugriff: über Node64 oder direkt im LAN
 
 `ACCESS_MODE` legt fest, wer den Container direkt erreichen darf:
@@ -139,7 +176,8 @@ docker exec mailbutsmart node src/backup.js
 ### Rücksicherung
 
 1. Container stoppen: `docker stop mailbutsmart`
-2. Gewünschte Sicherung zurückkopieren (Dateiname anpassen, `ls` zeigt die vorhandenen):
+2. Gewünschte Sicherung zurückkopieren (Dateiname anpassen, `ls` zeigt die vorhandenen; mit dem fertigen Image
+   statt `mailbutsmart:latest` z. B. `ghcr.io/skydog288/mailbutsmart:1`):
    ```bash
    docker run --rm --user node -v mailbutsmart-data:/data --entrypoint sh mailbutsmart:latest -c \
      'ls /data/backup && cp /data/backup/mailbutsmart-20261221-031500.db /data/mailbutsmart.db && rm -f /data/mailbutsmart.db-wal /data/mailbutsmart.db-shm'
@@ -167,6 +205,24 @@ und das LDAP-Dienstkonto zu entschlüsseln. Besser den Schlüssel getrennt ableg
 Ein selbst gewählter Schlüssel (`SECRET_KEY` oder `SECRET_KEY_FILE`) muss mindestens 32 Zeichen haben, sonst startet der Container nicht.
 Neu erzeugen mit `openssl rand -hex 32`.
 
+### Schlüssel wechseln
+
+Zum Beispiel, wenn ein Backup mit `secret.key` in falsche Hände geraten sein könnte. Die gespeicherten Passwörter und
+2FA-Geheimnisse werden beim nächsten Start mit dem neuen Schlüssel verschlüsselt – niemand muss etwas neu eingeben.
+
+Mit dem automatisch erzeugten Schlüssel (`data/secret.key`):
+```bash
+docker exec mailbutsmart node src/backup.js
+docker exec mailbutsmart node src/rotate-key.js
+docker restart mailbutsmart
+```
+Der alte Schlüssel liegt danach in `data/secret.key.previous`. Im Log steht, wie viele Werte neu verschlüsselt wurden.
+Den alten Schlüssel aufheben, solange es ältere Sicherungen gibt, die damit verschlüsselt sind – danach löschen.
+
+Mit `SECRET_KEY_FILE` (Docker-Secret): neuen Schlüssel erzeugen (`openssl rand -hex 32`), den bisherigen als
+`SECRET_KEY_PREVIOUS_FILE` und den neuen als `SECRET_KEY_FILE` eintragen, Stack neu starten.
+`SECRET_KEY_PREVIOUS_FILE` später wieder entfernen.
+
 ## Einstellungen (Umgebungsvariablen)
 
 | Variable | Standard | Bedeutung |
@@ -175,6 +231,7 @@ Neu erzeugen mit `openssl rand -hex 32`.
 | `TZ` | Europe/Berlin | Zeitzone für Kalender |
 | `SECRET_KEY` | – | eigener Schlüssel statt `data/secret.key` (mind. 32 Zeichen) |
 | `SECRET_KEY_FILE` | – | Datei mit dem Schlüssel, z. B. ein Docker-Secret (hat Vorrang) |
+| `SECRET_KEY_PREVIOUS` / `SECRET_KEY_PREVIOUS_FILE` | – | bisheriger Schlüssel beim Schlüsselwechsel (siehe „Schlüssel wechseln“) |
 | `TRUST_PROXY` | private Netze | IP des Reverse Proxys (Node64); ohne Angabe kann ein Gerät im LAN seine IP vortäuschen |
 | `ACCESS_MODE` | open | `local`: Reverse Proxy und direkt aus dem LAN · `proxy`: nur Reverse Proxy · `open`: alle (siehe „Zugriff“) |
 | `LOCAL_NETWORKS` | private Netze | Netze, die im Modus `local` direkt zugreifen dürfen, z. B. `192.168.111.0/24, 192.168.1.0/24` |
@@ -195,6 +252,8 @@ Neu erzeugen mit `openssl rand -hex 32`.
 | `BACKUP_INTERVAL_HOURS` | 24 | Abstand der automatischen Datenbank-Sicherungen |
 | `SESSION_DAYS` | 14 | feste Obergrenze einer Anmeldung, auch bei Aktivität |
 | `AUTOREPLY_INTERVAL` | 120 | Prüfintervall der Abwesenheitsnotiz in Sekunden |
+| `AUDIT_DAYS` | 365 | so viele Tage bleiben Einträge im Protokoll (Audit-Log); `0` = nie löschen |
+| `SHUTDOWN_TIMEOUT_MS` | 8000 | so lange wartet `docker stop` auf laufende Anfragen, danach wird hart beendet (unter `stop_grace_period` bleiben) |
 
 ## Tastenkürzel
 
@@ -206,11 +265,14 @@ im Kalender: ←/→ blättern, T heute
 
 Bei jedem Push und Pull Request laufen auf GitHub automatisch zwei Prüfungen (`.github/workflows/ci.yml`):
 
-- **Tests:** Ersteinrichtung, Anmeldung, 2FA, LDAP, Zugriffsmodus und HTTPS, Größen-Grenzen, Schutz vor internen Zielen,
+- **Tests:** Ersteinrichtung, Anmeldung, 2FA, LDAP, Zugriffsmodus und HTTPS, Größen-Grenzen, Schutz vor internen Zielen
+  (auch über CalDAV-Weiterleitungen), Sitzungen und Abmelden auf allen Geräten, Protokoll, Schlüsselwechsel, sauberes Beenden,
   Serientermine im Kalender, Sicherung und Rücksicherung sowie der echte Mailfluss (Senden, Empfangen, Anhänge, Bcc, Ordner,
   Entwürfe) gegen einen Test-Mailserver (GreenMail). Dazu `npm audit` auf bekannte Lücken in den Abhängigkeiten.
-- **Docker-Image:** baut das Image und startet es wie in `compose.yaml` – mit Health-Check, HTTPS-Umleitung,
-  Ersteinrichtung, Sicherung und der Rücksicherung genau wie oben beschrieben.
+- **Docker-Image:** baut das Image und startet es gehärtet wie in `compose.yaml` – mit Health-Check, HTTPS-Umleitung,
+  Ersteinrichtung, Sicherung, der Rücksicherung genau wie oben beschrieben und `docker stop`.
+
+Ein Release (Git-Tag `v…`) führt dieselben Tests aus, bevor das Image veröffentlicht wird (`.github/workflows/release.yml`).
 
 Lokal (Node 22):
 

@@ -4,10 +4,11 @@ import multer from 'multer';
 import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
 import path from 'node:path';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
 import * as otp from 'otplib';
-import { db, encrypt, decrypt, userSettings, totpRequired } from './db.js';
+import { db, DATA_DIR, encrypt, decrypt, userSettings, totpRequired, hashToken, audit } from './db.js';
 import * as ldap from './ldap.js';
 import * as imap from './imap.js';
 import * as smtp from './smtp.js';
@@ -23,6 +24,8 @@ const PORT = Number(process.env.PORT || 8080);
 const SESSION_DAYS = Number(process.env.SESSION_DAYS || 14);          // feste Obergrenze einer Sitzung
 const SESSION_IDLE_HOURS = Number(process.env.SESSION_IDLE_HOURS || 12); // Abmeldung nach so langer Inaktivität
 const LDAP_RECHECK_MINUTES = Number(process.env.LDAP_RECHECK_MINUTES || 60); // LDAP/AD-Konten regelmäßig neu prüfen
+// Version: beim Docker-Build aus dem Git-Tag (APP_VERSION), sonst aus package.json
+const VERSION = process.env.APP_VERSION || JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
 
 const app = express();
 // TRUST_PROXY: Adresse des Reverse Proxys (Node64), damit nur er die echte Client-IP mitteilen darf.
@@ -104,7 +107,8 @@ function parseCookies(req) {
 function setSession(req, res, userId) {
   const token = crypto.randomBytes(32).toString('hex');
   const now = Date.now();
-  db.prepare('INSERT INTO sessions (token, user_id, expires, last_seen, ldap_checked) VALUES (?, ?, ?, ?, ?)').run(token, userId, now + SESSION_DAYS * 86400_000, now, now);
+  db.prepare('INSERT INTO sessions (token, user_id, expires, last_seen, ldap_checked, created, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(hashToken(token), userId, now + SESSION_DAYS * 86400_000, now, now, now, req.ip || '', String(req.headers['user-agent'] || '').slice(0, 300));
   res.setHeader('Set-Cookie', `mbs=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_DAYS * 86400}${req.secure ? '; Secure' : ''}`);
 }
 // Passwortprüfung: Mindestlänge + Abgleich mit geleakten Passwörtern (Have I Been Pwned, k-Anonymität:
@@ -129,6 +133,7 @@ function publicUser(u) {
     id: u.id, username: u.username, displayName: u.display_name, isAdmin: !!u.is_admin, totp: !!u.totp_secret,
     totpRequired: totpRequired(u), mustSetupTotp: totpRequired(u) && !u.totp_secret, authSource: u.auth_source, settings: userSettings(u),
     limits: (({ maxAttachmentMb, maxAttachmentFiles }) => ({ maxAttachmentMb, maxAttachmentFiles }))(mailLimits()),
+    ...(u.is_admin ? { version: VERSION } : {}),
   };
 }
 
@@ -155,14 +160,32 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
+// ---------- Sitzungen beenden ----------
+// Offene Live-Verbindungen (Server-Sent Events) gehören zu einer Sitzung. Endet die Sitzung, wird auch die
+// Verbindung getrennt – sonst kämen nach dem Abmelden weiter Benachrichtigungen über neue Mails an.
+const streams = new Set(); // { res, token, userId }
+function closeStreams(match) {
+  for (const st of streams) if (match(st)) { streams.delete(st); st.res.end(); }
+}
+// Löscht die passenden Sitzungen (WHERE-Bedingung mit Parametern) und trennt ihre Live-Verbindungen
+function endSessions(where, ...params) {
+  const tokens = new Set(db.prepare(`SELECT token FROM sessions WHERE ${where}`).all(...params).map((r) => r.token));
+  if (tokens.size) db.prepare(`DELETE FROM sessions WHERE ${where}`).run(...params);
+  closeStreams((st) => tokens.has(st.token));
+  return tokens.size;
+}
+const sessionAlive = db.prepare('SELECT 1 FROM sessions WHERE token = ? AND expires > ? AND last_seen > ?');
+const isAlive = (token) => !!sessionAlive.get(token, Date.now(), Date.now() - SESSION_IDLE_HOURS * 3600_000);
+
 const ldapChecks = new Map(); // user_id -> laufende Prüfung (parallele Anfragen warten auf dieselbe)
 async function checkLdapSession(row) {
   if (!ldapChecks.has(row.id)) {
     ldapChecks.set(row.id, (async () => {
       const r = await ldap.recheck(row.username);
       if (r && !r.ok) {
-        db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.id);
+        endSessions('user_id = ?', row.id);
         console.log(`[ldap] Sitzungen von ${row.username} beendet: ${r.reason}`);
+        audit({ user: row, action: 'ldap.revoked', detail: r.reason, ok: false });
         return false;
       }
       // r === null: Domänencontroller nicht erreichbar → Sitzung bleibt, nächster Versuch nach dem Prüfintervall
@@ -175,11 +198,12 @@ async function checkLdapSession(row) {
 }
 
 async function auth(req, res, next) {
-  const token = parseCookies(req).mbs;
+  const cookie = parseCookies(req).mbs;
+  const token = cookie && hashToken(cookie);
   const now = Date.now();
   const s = token && db.prepare('SELECT * FROM sessions WHERE token = ? AND expires > ? AND last_seen > ?').get(token, now, now - SESSION_IDLE_HOURS * 3600_000);
   if (!s) {
-    if (token) db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    if (token) endSessions('token = ?', token);
     return res.status(401).json({ error: 'Nicht angemeldet' });
   }
   let row = db.prepare('SELECT * FROM users WHERE id = ?').get(s.user_id);
@@ -190,7 +214,7 @@ async function auth(req, res, next) {
   }
   // Aktivität höchstens einmal pro Minute speichern
   if (now - s.last_seen > 60_000) db.prepare('UPDATE sessions SET last_seen = ? WHERE token = ?').run(now, token);
-  req.user = row; req.token = token;
+  req.user = row; req.token = token; // req.token = Hash des Tokens (so steht er in der Datenbank)
   // Pflicht-2FA: bis zur Einrichtung sind nur Profil, 2FA-Einrichtung und Abmelden erlaubt
   if (totpRequired(row) && !row.totp_secret && !TOTP_SETUP_PATHS.has(req.originalUrl.split('?')[0])) {
     return res.status(403).json({ error: 'Bitte zuerst die Zwei-Faktor-Anmeldung einrichten.', code: 'totp_setup_required' });
@@ -250,6 +274,7 @@ app.post('/api/setup', wrap(async (req, res) => {
   const want = Buffer.from(setupToken || '');
   if (!setupToken || given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
     console.warn(`[sicherheit] Ersteinrichtung mit falschem Einrichtungscode von ${req.ip}`);
+    audit({ ip: req.ip, action: 'setup', detail: 'falscher Einrichtungscode', ok: false });
     throw bad('Der Einrichtungscode ist falsch. Er steht im Container-Log (docker logs mailbutsmart).', 403);
   }
   const { username, password, displayName } = req.body || {};
@@ -258,6 +283,7 @@ app.post('/api/setup', wrap(async (req, res) => {
   const r = db.prepare('INSERT INTO users (username, display_name, password_hash, is_admin) VALUES (?, ?, ?, 1)').run(username.trim(), displayName || username, bcrypt.hashSync(password, 12));
   setupToken = null;
   console.log(`[einrichtung] Administrator ${username.trim()} angelegt – Ersteinrichtung abgeschlossen.`);
+  audit({ userId: r.lastInsertRowid, username: username.trim(), ip: req.ip, action: 'setup', detail: 'Administrator angelegt' });
   setSession(req, res, r.lastInsertRowid);
   res.json({ ok: true });
 }));
@@ -266,15 +292,23 @@ app.post('/api/login', wrap(async (req, res) => {
   const { username = '', password = '', totp } = req.body || {};
   const uname = String(username).trim().toLowerCase();
   throttle(req.ip, uname);
+  const failed = (msg, detail, user) => {
+    audit({ user, username: user ? undefined : String(username).trim().slice(0, 100), ip: req.ip, action: 'login', detail, ok: false });
+    return bad(msg, 401);
+  };
   let u = db.prepare('SELECT * FROM users WHERE username = ?').get(username.trim());
   if (u && u.auth_source === 'local') {
-    if (!bcrypt.compareSync(password, u.password_hash)) throw bad('Benutzername oder Passwort falsch.', 401);
+    if (!bcrypt.compareSync(password, u.password_hash)) throw failed('Benutzername oder Passwort falsch.', 'falsches Passwort', u);
   } else {
     // LDAP / Active Directory
     const cfg = ldap.getConfig();
-    if (!cfg.enabled) throw bad(u ? 'Die LDAP-Anmeldung ist derzeit ausgeschaltet.' : 'Benutzername oder Passwort falsch.', 401);
-    const info = await ldap.authenticate(username.trim(), password);
-    if (!info) throw bad('Benutzername oder Passwort falsch.', 401);
+    if (!cfg.enabled) throw failed(u ? 'Die LDAP-Anmeldung ist derzeit ausgeschaltet.' : 'Benutzername oder Passwort falsch.', u ? 'LDAP ausgeschaltet' : 'unbekannter Benutzer', u);
+    let info;
+    try { info = await ldap.authenticate(username.trim(), password); } catch (e) {
+      if (e.status === 403) audit({ user: u, username: u ? undefined : String(username).trim().slice(0, 100), ip: req.ip, action: 'login', detail: `LDAP: ${e.message}`, ok: false });
+      throw e;
+    }
+    if (!info) throw failed('Benutzername oder Passwort falsch.', u ? 'falsches Passwort (LDAP)' : 'unbekannter Benutzer oder falsches Passwort (LDAP)', u);
     u = db.prepare("SELECT * FROM users WHERE ldap_dn = ? OR (username = ? AND auth_source = 'ldap')").get(info.dn, info.username);
     if (db.prepare("SELECT 1 FROM users WHERE username = ? AND auth_source = 'local'").get(info.username)) throw bad('Es gibt bereits einen lokalen Benutzer mit diesem Namen – bitte den Administrator fragen.', 409);
     if (!u) {
@@ -292,18 +326,20 @@ app.post('/api/login', wrap(async (req, res) => {
     if (!totp) return res.json({ needTotp: true });
     const code = String(totp).replace(/\s/g, '');
     const ok = (await otp.verify({ secret: decrypt(u.totp_secret), token: code, epochTolerance: 30 }))?.valid;
-    if (!ok) throw bad('Der Bestätigungscode ist ungültig.', 401);
-    if (usedCodes.get(u.id) === code) throw bad('Dieser Code wurde gerade schon verwendet – bitte den nächsten abwarten.', 401);
+    if (!ok) throw failed('Der Bestätigungscode ist ungültig.', 'falscher 2FA-Code', u);
+    if (usedCodes.get(u.id) === code) throw failed('Dieser Code wurde gerade schon verwendet – bitte den nächsten abwarten.', '2FA-Code erneut verwendet', u);
     usedCodes.set(u.id, code); setTimeout(() => { if (usedCodes.get(u.id) === code) usedCodes.delete(u.id); }, 120_000).unref();
   }
   clearAttempts(req.ip, uname);
   db.prepare("UPDATE users SET last_login = datetime('now') WHERE id = ?").run(u.id);
   setSession(req, res, u.id);
+  audit({ user: u, ip: req.ip, action: 'login', detail: u.auth_source === 'ldap' ? 'LDAP' : '' });
   res.json({ ok: true, mustSetupTotp: totpRequired(u) && !u.totp_secret });
 }));
 
 app.post('/api/logout', auth, (req, res) => {
-  db.prepare('DELETE FROM sessions WHERE token = ?').run(req.token);
+  endSessions('token = ?', req.token);
+  audit({ user: req.user, ip: req.ip, action: 'logout' });
   res.setHeader('Set-Cookie', 'mbs=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
   res.json({ ok: true });
 });
@@ -321,9 +357,34 @@ app.post('/api/me/password', auth, wrap(async (req, res) => {
   if (!bcrypt.compareSync(current || '', req.user.password_hash)) throw bad('Aktuelles Passwort ist falsch.', 401);
   await checkPassword(password, 'Das neue Passwort');
   db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(bcrypt.hashSync(password, 12), req.user.id);
-  db.prepare('DELETE FROM sessions WHERE user_id = ? AND token <> ?').run(req.user.id, req.token);
+  const ended = endSessions('user_id = ? AND token <> ?', req.user.id, req.token);
+  audit({ user: req.user, ip: req.ip, action: 'password.change', detail: ended ? `${ended} andere Sitzung(en) beendet` : '' });
   res.json({ ok: true });
 }));
+
+// ---------- Eigene Sitzungen ----------
+// Die Kennung einer Sitzung ist der Anfang des Token-Hashs – daraus lässt sich der Token nicht zurückrechnen.
+const sessionId = (token) => token.slice(0, 16);
+app.get('/api/me/sessions', auth, (req, res) => {
+  const now = Date.now();
+  const rows = db.prepare('SELECT token, created, last_seen, ip, user_agent FROM sessions WHERE user_id = ? AND expires > ? AND last_seen > ? ORDER BY last_seen DESC')
+    .all(req.user.id, now, now - SESSION_IDLE_HOURS * 3600_000);
+  res.json(rows.map((r) => ({ id: sessionId(r.token), created: r.created || null, lastSeen: r.last_seen, ip: r.ip, userAgent: r.user_agent, current: r.token === req.token })));
+});
+app.delete('/api/me/sessions/:id', auth, (req, res) => {
+  const id = String(req.params.id);
+  if (!/^[0-9a-f]{16}$/.test(id)) throw bad('Sitzung nicht gefunden', 404);
+  const current = sessionId(req.token) === id;
+  if (!endSessions('user_id = ? AND substr(token, 1, 16) = ?', req.user.id, id)) throw bad('Sitzung nicht gefunden', 404);
+  audit({ user: req.user, ip: req.ip, action: 'session.end', detail: current ? 'eigene Sitzung' : 'andere Sitzung' });
+  if (current) res.setHeader('Set-Cookie', 'mbs=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
+  res.json({ ok: true, current });
+});
+app.post('/api/me/sessions/logout-others', auth, (req, res) => {
+  const n = endSessions('user_id = ? AND token <> ?', req.user.id, req.token);
+  audit({ user: req.user, ip: req.ip, action: 'session.end', detail: `überall abgemeldet (${n} Sitzung(en))` });
+  res.json({ ok: true, ended: n });
+});
 
 // Zwei-Faktor-Anmeldung (TOTP, z. B. Microsoft/Google Authenticator, Bitwarden)
 const pendingTotp = new Map();
@@ -341,6 +402,7 @@ app.post('/api/me/totp/enable', auth, wrap(async (req, res) => {
   if (!ok) throw bad('Code stimmt nicht – Uhrzeit am Handy prüfen und erneut versuchen.');
   db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').run(encrypt(secret), req.user.id);
   pendingTotp.delete(req.user.id);
+  audit({ user: req.user, ip: req.ip, action: 'totp.enable' });
   res.json({ ok: true });
 }));
 app.delete('/api/me/totp', auth, wrap(async (req, res) => {
@@ -349,6 +411,7 @@ app.delete('/api/me/totp', auth, wrap(async (req, res) => {
   const ok = code && (await otp.verify({ secret: decrypt(req.user.totp_secret), token: code, epochTolerance: 30 }))?.valid;
   if (!ok) throw bad('Der Bestätigungscode ist ungültig.', 401);
   db.prepare('UPDATE users SET totp_secret = NULL WHERE id = ?').run(req.user.id);
+  audit({ user: req.user, ip: req.ip, action: 'totp.disable' });
   res.json({ ok: true });
 }));
 
@@ -356,7 +419,9 @@ app.delete('/api/me/totp', auth, wrap(async (req, res) => {
 app.get('/api/admin/users', auth, admin, (req, res) => {
   res.json(db.prepare(`SELECT u.id, u.username, u.display_name AS displayName, u.is_admin AS isAdmin, u.totp_secret IS NOT NULL AS totp, u.created_at AS createdAt,
     u.require_totp AS requireTotp, u.auth_source AS authSource, u.last_login AS lastLogin,
-    (SELECT COUNT(*) FROM accounts a WHERE a.user_id = u.id) AS accounts FROM users u ORDER BY u.username`).all());
+    (SELECT COUNT(*) FROM accounts a WHERE a.user_id = u.id) AS accounts,
+    (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires > @now AND s.last_seen > @idle) AS sessions FROM users u ORDER BY u.username`)
+    .all({ now: Date.now(), idle: Date.now() - SESSION_IDLE_HOURS * 3600_000 }));
 });
 app.post('/api/admin/users', auth, admin, wrap(async (req, res) => {
   const { username, password, displayName, isAdmin, requireTotp } = req.body || {};
@@ -364,10 +429,11 @@ app.post('/api/admin/users', auth, admin, wrap(async (req, res) => {
   await checkPassword(password);
   if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username.trim())) throw bad('Diesen Benutzernamen gibt es schon.', 409);
   db.prepare('INSERT INTO users (username, display_name, password_hash, is_admin, require_totp) VALUES (?, ?, ?, ?, ?)').run(username.trim(), displayName || username, bcrypt.hashSync(password, 12), isAdmin ? 1 : 0, requireTotp ? 1 : 0);
+  audit({ user: req.user, ip: req.ip, action: 'admin.user.create', detail: `${username.trim()}${isAdmin ? ' (Admin)' : ''}` });
   res.json({ ok: true });
 }));
 app.put('/api/admin/users/:id', auth, admin, wrap(async (req, res) => {
-  const { password, displayName, isAdmin, resetTotp, requireTotp } = req.body || {};
+  const { password, displayName, isAdmin, resetTotp, requireTotp, logoutAll } = req.body || {};
   const id = Number(req.params.id);
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
   if (!target) throw bad('Benutzer nicht gefunden', 404);
@@ -375,21 +441,47 @@ app.put('/api/admin/users/:id', auth, admin, wrap(async (req, res) => {
   if (password) await checkPassword(password); // vor allen Änderungen prüfen
   if (requireTotp !== undefined) db.prepare('UPDATE users SET require_totp = ? WHERE id = ?').run(requireTotp ? 1 : 0, id);
   if (id === req.user.id && isAdmin === false) throw bad('Du kannst dir selbst die Admin-Rechte nicht entziehen.');
+  if (id === req.user.id && logoutAll) throw bad('Deine eigenen Sitzungen beendest du unter Sicherheit → Angemeldete Geräte.');
+  const changes = [];
+  if (requireTotp !== undefined && !!requireTotp !== !!target.require_totp) changes.push(requireTotp ? '2FA verpflichtend' : '2FA nicht mehr verpflichtend');
   if (password) {
     db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(bcrypt.hashSync(password, 12), id);
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+    endSessions('user_id = ?', id);
+    changes.push('Passwort gesetzt');
   }
   if (displayName !== undefined) db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(displayName, id);
-  if (isAdmin !== undefined) db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(isAdmin ? 1 : 0, id);
-  if (resetTotp) { db.prepare('UPDATE users SET totp_secret = NULL WHERE id = ?').run(id); db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id); }
+  if (isAdmin !== undefined) {
+    db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(isAdmin ? 1 : 0, id);
+    if (!!isAdmin !== !!target.is_admin) changes.push(isAdmin ? 'Admin-Rechte erteilt' : 'Admin-Rechte entzogen');
+  }
+  if (resetTotp) { db.prepare('UPDATE users SET totp_secret = NULL WHERE id = ?').run(id); endSessions('user_id = ?', id); changes.push('2FA zurückgesetzt'); }
+  if (logoutAll) changes.push(`abgemeldet (${endSessions('user_id = ?', id)} Sitzung(en))`);
+  if (changes.length) audit({ user: req.user, ip: req.ip, action: 'admin.user.update', detail: `${target.username}: ${changes.join(', ')}` });
   res.json({ ok: true });
 }));
 app.delete('/api/admin/users/:id', auth, admin, (req, res) => {
   const id = Number(req.params.id);
   if (id === req.user.id) throw bad('Du kannst dich nicht selbst löschen.');
+  const target = db.prepare('SELECT username FROM users WHERE id = ?').get(id);
+  if (!target) throw bad('Benutzer nicht gefunden', 404);
   for (const a of db.prepare('SELECT id FROM accounts WHERE user_id = ?').all(id)) imap.dropClient(a.id);
+  endSessions('user_id = ?', id);
   db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  audit({ user: req.user, ip: req.ip, action: 'admin.user.delete', detail: target.username });
   res.json({ ok: true });
+});
+
+// ---------- Audit-Log (Admin) ----------
+app.get('/api/admin/audit', auth, admin, (req, res) => {
+  const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500);
+  const before = Number(req.query.before) || Number.MAX_SAFE_INTEGER;
+  const q = String(req.query.q || '').trim().slice(0, 100);
+  const like = `%${q}%`;
+  const rows = db.prepare(`SELECT id, ts, username, ip, action, detail, ok FROM audit_log WHERE id < ?
+    ${q ? 'AND (username LIKE ? OR ip LIKE ? OR action LIKE ? OR detail LIKE ?)' : ''}
+    ${req.query.failed === '1' ? 'AND ok = 0' : ''} ORDER BY id DESC LIMIT ?`)
+    .all(...[before, ...(q ? [like, like, like, like] : []), limit + 1]);
+  res.json({ entries: rows.slice(0, limit).map((r) => ({ ...r, ok: !!r.ok })), more: rows.length > limit });
 });
 
 // ---------- Anhang-Grenzen (Admin) ----------
@@ -409,12 +501,17 @@ app.put('/api/admin/limits', auth, admin, (req, res) => {
   }
   const L = mailLimits();
   console.log(`[admin] ${req.user.username} hat die Anhang-Grenzen geändert: ${L.maxAttachmentMb} MB, ${L.maxAttachmentFiles} Dateien${L.custom ? '' : ' (Standard)'}`);
+  audit({ user: req.user, ip: req.ip, action: 'admin.limits', detail: `${L.maxAttachmentMb} MB, ${L.maxAttachmentFiles} Dateien${L.custom ? '' : ' (Standard)'}` });
   res.json({ ...L, defaults: LIMIT_DEFAULTS, range: LIMIT_RANGE });
 });
 
 // ---------- LDAP / Active Directory (Admin) ----------
 app.get('/api/admin/ldap', auth, admin, (req, res) => res.json(ldap.publicConfig()));
-app.put('/api/admin/ldap', auth, admin, (req, res) => { ldap.saveConfig(req.body || {}); res.json(ldap.publicConfig()); });
+app.put('/api/admin/ldap', auth, admin, (req, res) => {
+  const c = ldap.saveConfig(req.body || {});
+  audit({ user: req.user, ip: req.ip, action: 'admin.ldap', detail: `${c.enabled ? 'eingeschaltet' : 'ausgeschaltet'} · ${c.url}${req.body?.bindPassword ? ' · Dienstkonto-Passwort geändert' : ''}` });
+  res.json(ldap.publicConfig());
+});
 app.post('/api/admin/ldap/test', auth, admin, wrap(async (req, res) => {
   const { testUser, ...cfg } = req.body || {};
   res.json(await ldap.test(cfg, String(testUser || '').trim()));
@@ -460,6 +557,7 @@ app.post('/api/accounts', auth, wrap(async (req, res) => {
   const r = db.prepare(`INSERT INTO accounts (user_id, name, email, sender_name, imap_host, imap_port, imap_secure, smtp_host, smtp_port, smtp_secure, username, password_enc, sort)
     VALUES (@user_id, @name, @email, @sender_name, @imap_host, @imap_port, @imap_secure, @smtp_host, @smtp_port, @smtp_secure, @username, @password_enc, @sort)`)
     .run({ ...a, user_id: req.user.id, password_enc: encrypt(req.body.password), sort });
+  audit({ user: req.user, ip: req.ip, action: 'account.create', detail: `${a.email} (${a.imap_host})` });
   res.json(publicAccount(db.prepare('SELECT * FROM accounts WHERE id = ?').get(r.lastInsertRowid)));
 }));
 app.put('/api/accounts/:id', auth, wrap(async (req, res) => {
@@ -477,13 +575,14 @@ app.put('/api/accounts/:id', auth, wrap(async (req, res) => {
   db.prepare(`UPDATE accounts SET name=@name, email=@email, sender_name=@sender_name, imap_host=@imap_host, imap_port=@imap_port, imap_secure=@imap_secure,
     smtp_host=@smtp_host, smtp_port=@smtp_port, smtp_secure=@smtp_secure, username=@username, password_enc=@password_enc WHERE id=@id`)
     .run({ ...a, password_enc: encrypt(pw), id: old.id });
-  if (connChanged) imap.dropClient(old.id);
+  if (connChanged) { imap.dropClient(old.id); audit({ user: req.user, ip: req.ip, action: 'account.update', detail: `${a.email} (${a.imap_host})${b.password ? ' · Passwort geändert' : ''}` }); }
   res.json(publicAccount(db.prepare('SELECT * FROM accounts WHERE id = ?').get(old.id)));
 }));
 app.delete('/api/accounts/:id', auth, (req, res) => {
   const a = imap.getAccount(req.params.id, req.user.id);
   imap.dropClient(a.id);
   db.prepare('DELETE FROM accounts WHERE id = ?').run(a.id);
+  audit({ user: req.user, ip: req.ip, action: 'account.delete', detail: a.email });
   res.json({ ok: true });
 });
 app.post('/api/accounts/order', auth, (req, res) => {
@@ -637,14 +736,17 @@ app.post('/api/caldav', auth, wrap(async (req, res) => {
   const { name, url, username, password } = req.body || {};
   if (!url || !username || !password) throw bad('Adresse, Benutzername und Passwort sind Pflicht.');
   await cal.guardDav(url.trim(), req.user.id);
-  const client = await cal.davLogin(url.trim(), username.trim(), password);
+  const client = await cal.davLogin(url.trim(), username.trim(), password, req.user.id);
   const n = (await client.fetchCalendars()).length;
   db.prepare('INSERT INTO caldav (user_id, name, url, username, password_enc) VALUES (?, ?, ?, ?, ?)').run(req.user.id, name || 'CalDAV', url.trim(), username.trim(), encrypt(password));
+  audit({ user: req.user, ip: req.ip, action: 'caldav.create', detail: url.trim() });
   res.json({ ok: true, calendars: n });
 }));
 app.delete('/api/caldav/:id', auth, (req, res) => {
+  const c = db.prepare('SELECT url FROM caldav WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
   db.prepare('DELETE FROM caldav WHERE id = ? AND user_id = ?').run(req.params.id, req.user.id);
   cal.dropDav(Number(req.params.id));
+  if (c) audit({ user: req.user, ip: req.ip, action: 'caldav.delete', detail: c.url });
   res.json({ ok: true });
 });
 
@@ -657,13 +759,24 @@ app.get('/api/events', auth, (req, res) => {
   const accounts = db.prepare('SELECT * FROM accounts WHERE user_id = ?').all(req.user.id);
   const ids = new Set(accounts.map((a) => a.id));
   accounts.forEach((a) => imap.startWatcher(a));
+  const st = { res, token: req.token, userId: req.user.id };
+  streams.add(st);
   const onMail = (e) => { if (ids.has(e.accountId)) res.write(`event: mail\ndata: ${JSON.stringify(e)}\n\n`); };
   imap.events.on('mail', onMail);
-  const ping = setInterval(() => res.write(': ping\n\n'), 25000);
-  req.on('close', () => { clearInterval(ping); imap.events.off('mail', onMail); accounts.forEach((a) => imap.releaseWatcher(a.id)); });
+  // Regelmäßig prüfen, ob die Sitzung noch gilt (abgelaufen, anderswo beendet, Benutzer gelöscht …)
+  const ping = setInterval(() => { if (isAlive(req.token)) res.write(': ping\n\n'); else closeStreams((x) => x === st); }, Number(process.env.SSE_PING_MS || 25000));
+  res.on('close', () => { streams.delete(st); clearInterval(ping); imap.events.off('mail', onMail); accounts.forEach((a) => imap.releaseWatcher(a.id)); });
 });
 
-app.get('/api/health', (req, res) => res.json({ ok: true }));
+// Health-Check für Docker: prüft Datenbank und Schreibrechte auf /data. Beim Herunterfahren 503.
+let shuttingDown = false;
+app.get('/api/health', (req, res) => {
+  const checks = {};
+  try { checks.db = db.prepare('SELECT 1 AS x').get().x === 1 ? 'ok' : 'fehler'; } catch (e) { checks.db = `fehler: ${e.message}`; }
+  try { fs.accessSync(DATA_DIR, fs.constants.W_OK); checks.data = 'ok'; } catch { checks.data = 'nicht beschreibbar'; }
+  const ok = !shuttingDown && Object.values(checks).every((v) => v === 'ok');
+  res.status(ok ? 200 : 503).json({ ok, ...checks, ...(shuttingDown ? { status: 'fährt herunter' } : {}) });
+});
 
 // ---------- Oberfläche ----------
 app.use('/fonts', express.static(path.join(ROOT, 'node_modules/@fontsource-variable/inter/files'), { maxAge: '30d' }));
@@ -686,10 +799,29 @@ app.use((err, req, res, next) => {
   res.status(status).json({ error: msg });
 });
 
-access.startHttps(app);
-app.listen(PORT, () => {
-  console.log(`MAILbutSMART läuft auf Port ${PORT}`);
+const servers = [];
+access.startHttps(app).then((s) => { if (s) servers.push(s); });
+servers.push(app.listen(PORT, () => {
+  console.log(`MAILbutSMART ${VERSION} läuft auf Port ${PORT}`);
   announceSetupToken();
   startAutoreply();
   startBackups();
-});
+}));
+
+// ---------- Sauber herunterfahren (docker stop schickt SIGTERM) ----------
+// Keine neuen Verbindungen annehmen, laufende Anfragen (z. B. Mail senden) beenden lassen, Live-Verbindungen und
+// IMAP-Verbindungen schließen, die Datenbank sauber zumachen. Nach SHUTDOWN_TIMEOUT_MS wird hart beendet.
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[start] ${signal} empfangen – MAILbutSMART wird beendet …`);
+  setTimeout(() => { console.error('[start] Beenden dauert zu lange – wird erzwungen.'); process.exit(1); }, Number(process.env.SHUTDOWN_TIMEOUT_MS || 8000)).unref();
+  closeStreams(() => true);
+  await Promise.all(servers.map((s) => new Promise((resolve) => { s.close(() => resolve()); s.closeIdleConnections?.(); })));
+  await imap.closeAll();
+  try { db.pragma('wal_checkpoint(TRUNCATE)'); db.close(); } catch (e) { console.error('[start] Datenbank nicht sauber geschlossen:', e.message); }
+  console.log('[start] Beendet.');
+  process.exit(0);
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

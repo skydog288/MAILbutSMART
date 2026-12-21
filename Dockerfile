@@ -7,7 +7,14 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 FROM node:22-bookworm-slim
-ENV NODE_ENV=production DATA_DIR=/data PORT=8080 TZ=Europe/Berlin
+# Version aus dem Git-Tag (Release-Workflow), sonst die aus package.json
+ARG APP_VERSION
+LABEL org.opencontainers.image.title="MAILbutSMART" \
+      org.opencontainers.image.description="Webmail im ITbutSMART-Design (IMAP, SMTP, CalDAV)" \
+      org.opencontainers.image.source="https://github.com/skydog288/MAILbutSMART" \
+      org.opencontainers.image.licenses="ISC" \
+      org.opencontainers.image.version="${APP_VERSION}"
+ENV NODE_ENV=production DATA_DIR=/data PORT=8080 TZ=Europe/Berlin APP_VERSION=${APP_VERSION}
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends tzdata tini && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /data && chown node:node /data

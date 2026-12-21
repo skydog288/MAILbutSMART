@@ -41,9 +41,40 @@ export async function guardDav(url, userId) {
   await checkHost(u.hostname, { allowPrivate: allowPrivateFor(userId), label: 'Der CalDAV-Server' });
 }
 
-export async function davLogin(url, username, password) {
-  const client = new DAVClient({ serverUrl: url, credentials: { username, password }, authMethod: 'Basic', defaultAccountType: 'caldav' });
+// Jede Anfrage an den CalDAV-Server – auch Weiterleitungen und Adressen, die der Server selbst nennt
+// (Principal, Kalender-Home) – wird vor dem Senden erneut geprüft. Sonst könnte ein fremder Server per
+// Weiterleitung auf 127.0.0.1 oder ins interne Netz zeigen. Weiterleitungen folgen wir darum selbst.
+const MAX_REDIRECTS = 5;
+export function guardedFetch(userId) {
+  return async (input, init = {}) => {
+    let url = new URL(typeof input === 'string' || input instanceof URL ? String(input) : input.url);
+    let opts = { ...init };
+    const follow = (opts.redirect ?? 'follow') === 'follow';
+    for (let hop = 0; ; hop++) {
+      await guardDav(url.href, userId);
+      const res = await fetch(url, { ...opts, redirect: 'manual' });
+      const location = res.headers.get('location');
+      if (!follow || ![301, 302, 303, 307, 308].includes(res.status) || !location) return res;
+      if (hop >= MAX_REDIRECTS) throw Object.assign(new Error('Der CalDAV-Server leitet zu oft weiter.'), { status: 502 });
+      const next = new URL(location, url);
+      // Zugangsdaten nicht an einen anderen Server weitergeben
+      if (next.origin !== url.origin && opts.headers) {
+        const headers = new Headers(opts.headers);
+        headers.delete('authorization');
+        opts = { ...opts, headers };
+      }
+      if (res.status === 303 || ((res.status === 301 || res.status === 302) && (opts.method || 'GET').toUpperCase() === 'POST')) {
+        opts = { ...opts, method: 'GET', body: undefined };
+      }
+      url = next;
+    }
+  };
+}
+
+export async function davLogin(url, username, password, userId) {
+  const client = new DAVClient({ serverUrl: url, credentials: { username, password }, authMethod: 'Basic', defaultAccountType: 'caldav', fetch: guardedFetch(userId) });
   try { await client.login(); } catch (e) {
+    if (e.status === 400) throw e; // gesperrtes Ziel (auch nach einer Weiterleitung)
     const err = new Error(/401|unauth/i.test(String(e?.message)) ? 'CalDAV-Anmeldung fehlgeschlagen – Zugangsdaten prüfen.' : `CalDAV-Server nicht erreichbar: ${e.message}`);
     err.status = 502; throw err;
   }
@@ -54,7 +85,7 @@ async function davFor(src) {
   const c = clients.get(src.id);
   if (c && Date.now() - c.at < 600_000) return c;
   await guardDav(src.url, src.user_id);
-  const client = await davLogin(src.url, src.username, decrypt(src.password_enc));
+  const client = await davLogin(src.url, src.username, decrypt(src.password_enc), src.user_id);
   const calendars = (await client.fetchCalendars()).filter((cal) => !cal.components || cal.components.includes('VEVENT'));
   const entry = { client, calendars, at: Date.now() };
   clients.set(src.id, entry);

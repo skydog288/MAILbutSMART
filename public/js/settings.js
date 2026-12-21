@@ -21,7 +21,7 @@ export function openSettings(tab = 'general', opts = {}) {
   const tabs = [
     ['general', 'Allgemein', 'sliders'], ['accounts', 'Postfächer', 'server'], ['signatures', 'Signaturen', 'sign'],
     ['autoreply', 'Abwesenheit', 'plane'], ['calendars', 'Kalender', 'calendar'], ['security', 'Sicherheit', 'shield'],
-    ...(state.me.isAdmin ? [['users', 'Benutzer', 'users'], ['limits', 'Anhänge', 'clip'], ['ldap', 'LDAP / AD', 'server']] : []),
+    ...(state.me.isAdmin ? [['users', 'Benutzer', 'users'], ['limits', 'Anhänge', 'clip'], ['ldap', 'LDAP / AD', 'server'], ['audit', 'Protokoll', 'shield']] : []),
   ];
   const section = h('section');
   const navBtns = tabs.map(([k, l, ic]) => h('button', { 'data-k': k, onclick: () => show(k) }, icon(ic), l));
@@ -30,7 +30,8 @@ export function openSettings(tab = 'general', opts = {}) {
     section.replaceChildren(h('div', { class: 'loading-row' }, h('span', { class: 'spinner' })));
     Promise.resolve(PAGES[k](section, o)).catch(fail);
   };
-  dlg = dialog({ title: 'Einstellungen', wide: true, body: h('div', { class: 'settings' }, h('nav', {}, navBtns), section), onClose: () => { dlg = null; } });
+  const version = state.me.version ? h('div', { class: 'small muted', style: { padding: '12px 10px 0' } }, `Version ${state.me.version}`) : null;
+  dlg = dialog({ title: 'Einstellungen', wide: true, body: h('div', { class: 'settings' }, h('nav', {}, navBtns, version), section), onClose: () => { dlg = null; } });
   show(tab, opts);
 }
 
@@ -260,7 +261,8 @@ const PAGES = {
       ldapUser ? null : h('div', { class: 'card', style: { maxWidth: '560px' } }, h('div', { class: 'stack' }, h('div', { class: 't' }, 'Passwort ändern'),
         h('label', { class: 'field' }, 'Aktuelles Passwort', cur), h('div', { class: 'grid2' }, h('label', { class: 'field' }, 'Neues Passwort', np), h('label', { class: 'field' }, 'Wiederholen', np2)),
         pwErr, h('div', {}, h('button', { class: 'btn primary', onclick: changePw }, 'Ändern')))),
-      h('div', { class: 'card', style: { maxWidth: '560px' } }, h('div', { class: 'stack' }, h('div', { class: 't' }, 'Zwei-Faktor-Anmeldung (2FA)'), totpBox)));
+      h('div', { class: 'card', style: { maxWidth: '560px' } }, h('div', { class: 'stack' }, h('div', { class: 't' }, 'Zwei-Faktor-Anmeldung (2FA)'), totpBox)),
+      sessionsCard());
   },
 
   // ---------- Benutzer (Admin) ----------
@@ -268,14 +270,77 @@ const PAGES = {
     const users = await get('/api/admin/users');
     const tfa = (u) => u.totp ? h('span', { class: 'tag ok' }, u.isAdmin || u.requireTotp ? 'an · Pflicht' : 'an')
       : (u.isAdmin || u.requireTotp) ? h('span', { class: 'tag orange', title: 'Wird bei der nächsten Anmeldung eingerichtet' }, 'Pflicht · offen') : h('span', { class: 'muted' }, 'aus');
-    const tbl = h('table', { class: 'users' }, h('tr', {}, ['Benutzer', 'Anzeigename', 'Quelle', 'Rolle', '2FA', 'Letzte Anmeldung', 'Postfächer', ''].map((t) => h('th', {}, t))),
+    const tbl = h('table', { class: 'users' }, h('tr', {}, ['Benutzer', 'Anzeigename', 'Quelle', 'Rolle', '2FA', 'Letzte Anmeldung', 'Postfächer', 'Sitzungen', ''].map((t) => h('th', {}, t))),
       users.map((u) => h('tr', {}, h('td', {}, u.username), h('td', {}, u.displayName), h('td', {}, u.authSource === 'ldap' ? h('span', { class: 'tag' }, 'LDAP') : 'Lokal'),
         h('td', {}, u.isAdmin ? h('span', { class: 'tag orange' }, 'Admin') : 'Benutzer'),
-        h('td', {}, tfa(u)), h('td', { class: 'small muted' }, u.lastLogin ? new Date(u.lastLogin.replace(' ', 'T') + 'Z').toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : '–'), h('td', {}, u.accounts),
+        h('td', {}, tfa(u)), h('td', { class: 'small muted' }, u.lastLogin ? new Date(u.lastLogin.replace(' ', 'T') + 'Z').toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : '–'), h('td', {}, u.accounts), h('td', {}, u.sessions),
         h('td', { style: { textAlign: 'right' } }, h('button', { class: 'btn', onclick: () => userDialog(u, () => PAGES.users(sec)) }, 'Bearbeiten')))));
     fill(sec, ...head('Benutzerverwaltung', 'Jeder Benutzer hat seinen eigenen Login und eigene Postfächer, Signaturen und Kalender. Für Administratoren ist die Zwei-Faktor-Anmeldung immer Pflicht, für Benutzer kannst du sie einzeln verlangen. Benutzer aus LDAP/AD werden bei der ersten Anmeldung automatisch angelegt.'),
       tbl, h('div', { style: { marginTop: '14px' } }, h('button', { class: 'btn primary', onclick: () => userDialog(null, () => PAGES.users(sec)) }, icon('plus'), 'Benutzer anlegen')));
   },
+};
+
+// ---------- Angemeldete Geräte ----------
+const fmtTime = (ms) => (ms ? new Date(ms).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : '–');
+function browserName(ua = '') {
+  const b = /Edg\//.test(ua) ? 'Edge' : /OPR\//.test(ua) ? 'Opera' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : '';
+  const os = /Windows/.test(ua) ? 'Windows' : /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Mac OS X/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : '';
+  return [b, os].filter(Boolean).join(' auf ') || (ua ? ua.slice(0, 60) : 'Unbekannter Browser');
+}
+function sessionsCard() {
+  const list = h('div', { class: 'stack' }, h('div', { class: 'loading-row' }, h('span', { class: 'spinner' })));
+  const load = async () => {
+    const rows = await get('/api/me/sessions');
+    const others = rows.filter((r) => !r.current).length;
+    list.replaceChildren(
+      ...rows.map((r) => h('div', { class: 'card-row' }, icon('shield'),
+        h('div', { class: 'grow' }, h('div', {}, browserName(r.userAgent), r.current ? h('span', { class: 'tag ok', style: { marginLeft: '8px' } }, 'dieses Gerät') : null),
+          h('div', { class: 'small muted' }, `${r.ip || 'unbekannte Adresse'} · angemeldet ${fmtTime(r.created)} · zuletzt aktiv ${fmtTime(r.lastSeen)}`)),
+        r.current ? null : h('button', { class: 'btn', onclick: async () => { try { await del(`/api/me/sessions/${r.id}`); toast('Sitzung beendet'); load(); } catch (e) { fail(e); } } }, 'Abmelden'))),
+      h('div', {}, h('button', { class: 'btn danger', disabled: !others, onclick: async () => {
+        if (!await confirmBox('Auf allen anderen Geräten abmelden? Dieses Gerät bleibt angemeldet.', { ok: 'Überall abmelden', danger: true })) return;
+        try { const r = await post('/api/me/sessions/logout-others'); toast(`${r.ended} Sitzung(en) beendet`); load(); } catch (e) { fail(e); }
+      } }, 'Auf allen anderen Geräten abmelden')));
+  };
+  load().catch(fail);
+  return h('div', { class: 'card', style: { maxWidth: '560px' } }, h('div', { class: 'stack' }, h('div', { class: 't' }, 'Angemeldete Geräte'),
+    h('div', { class: 'small muted' }, 'Unbekanntes Gerät dabei? Abmelden und das Passwort ändern.'), list));
+}
+
+// ---------- Protokoll (Audit-Log, Admin) ----------
+const AUDIT_LABEL = {
+  login: 'Anmeldung', logout: 'Abmeldung', setup: 'Ersteinrichtung', 'password.change': 'Passwort geändert', 'totp.enable': '2FA eingeschaltet', 'totp.disable': '2FA ausgeschaltet',
+  'session.end': 'Sitzung beendet', 'ldap.revoked': 'LDAP: Zugang entzogen', 'admin.user.create': 'Benutzer angelegt', 'admin.user.update': 'Benutzer geändert',
+  'admin.user.delete': 'Benutzer gelöscht', 'admin.limits': 'Anhang-Grenzen geändert', 'admin.ldap': 'LDAP-Einstellungen geändert',
+  'account.create': 'Postfach hinzugefügt', 'account.update': 'Postfach geändert', 'account.delete': 'Postfach entfernt', 'caldav.create': 'CalDAV verbunden', 'caldav.delete': 'CalDAV entfernt',
+};
+PAGES.audit = async (sec) => {
+  const search = h('input', { class: 'input', placeholder: 'Suchen (Benutzer, IP, Ereignis …)', style: { maxWidth: '280px' } });
+  const onlyFailed = h('input', { type: 'checkbox' });
+  const body = h('tbody');
+  const more = h('button', { class: 'btn', style: { display: 'none' } }, 'Ältere laden');
+  let before = 0;
+  const load = async (reset) => {
+    if (reset) { before = 0; body.replaceChildren(); }
+    const r = await get(`/api/admin/audit?${new URLSearchParams({ q: search.value, failed: onlyFailed.checked ? '1' : '', ...(before ? { before } : {}) })}`);
+    for (const e of r.entries) {
+      body.append(h('tr', {}, h('td', { class: 'small muted', style: { whiteSpace: 'nowrap' } }, fmtTime(e.ts)), h('td', {}, e.username || '–'),
+        h('td', {}, e.ok ? null : h('span', { class: 'tag orange', style: { marginRight: '6px' } }, 'fehlgeschlagen'), AUDIT_LABEL[e.action] || e.action),
+        h('td', { class: 'small' }, e.detail), h('td', { class: 'small muted' }, e.ip)));
+    }
+    before = r.entries.at(-1)?.id || before;
+    more.style.display = r.more ? '' : 'none';
+    if (!body.children.length) body.append(h('tr', {}, h('td', { colspan: 5, class: 'muted' }, 'Keine Einträge.')));
+  };
+  let t;
+  search.oninput = () => { clearTimeout(t); t = setTimeout(() => load(true).catch(fail), 300); };
+  onlyFailed.onchange = () => load(true).catch(fail);
+  more.onclick = () => load(false).catch(fail);
+  fill(sec, ...head('Protokoll', 'Sicherheitsrelevante Ereignisse: Anmeldungen (auch fehlgeschlagene), Passwort- und 2FA-Änderungen, beendete Sitzungen und Änderungen durch Administratoren. Einträge werden nach 365 Tagen gelöscht (AUDIT_DAYS).'),
+    h('div', { class: 'row', style: { marginBottom: '10px' } }, search, h('label', { class: 'check' }, onlyFailed, 'Nur fehlgeschlagene')),
+    h('table', { class: 'users' }, h('thead', {}, h('tr', {}, ['Zeit', 'Benutzer', 'Ereignis', 'Details', 'IP-Adresse'].map((x) => h('th', {}, x)))), body),
+    h('div', { style: { marginTop: '10px' } }, more));
+  await load(true);
 };
 
 // ---------- LDAP / Active Directory ----------
@@ -430,13 +495,14 @@ function userDialog(u, done) {
   const syncReq = () => { requireTotp.disabled = isAdmin.checked; if (isAdmin.checked) requireTotp.checked = true; };
   isAdmin.addEventListener('change', syncReq); syncReq();
   const resetTotp = h('input', { type: 'checkbox' });
+  const logoutAll = h('input', { type: 'checkbox' });
   const err = h('div', { class: 'err' });
   const save = async () => {
     err.textContent = '';
     try {
       const reqT = isAdmin.checked ? !!u?.requireTotp : requireTotp.checked;
       if (isNew) await post('/api/admin/users', { username: username.value, displayName: displayName.value, password: password.value, isAdmin: isAdmin.checked, requireTotp: reqT });
-      else await put(`/api/admin/users/${u.id}`, { displayName: displayName.value, password: (!isLdap && password.value) || undefined, isAdmin: isAdmin.checked, resetTotp: resetTotp.checked, requireTotp: reqT });
+      else await put(`/api/admin/users/${u.id}`, { displayName: displayName.value, password: (!isLdap && password.value) || undefined, isAdmin: isAdmin.checked, resetTotp: resetTotp.checked, requireTotp: reqT, logoutAll: logoutAll.checked || undefined });
       d.close(); toast('Gespeichert'); done();
     } catch (e) { err.textContent = e.message; }
   };
@@ -453,7 +519,8 @@ function userDialog(u, done) {
       h('label', { class: 'check' }, isAdmin, 'Administrator (darf Benutzer und LDAP verwalten)'),
       isLdap ? h('div', { class: 'small muted', style: { marginTop: '-8px' } }, 'Ist in den LDAP-Einstellungen eine Admin-Gruppe hinterlegt, wird diese Rolle bei jeder Anmeldung aus der Gruppe übernommen.') : null,
       h('label', { class: 'check' }, requireTotp, 'Zwei-Faktor-Anmeldung verpflichtend', isAdmin.checked ? h('span', { class: 'small muted' }, ' (für Admins immer)') : null),
-      !isNew && u.totp ? h('label', { class: 'check' }, resetTotp, 'Zwei-Faktor-Anmeldung zurücksetzen (z. B. bei verlorenem Handy)') : null, err),
+      !isNew && u.totp ? h('label', { class: 'check' }, resetTotp, 'Zwei-Faktor-Anmeldung zurücksetzen (z. B. bei verlorenem Handy)') : null,
+      !isNew && u.id !== state.me.id && u.sessions ? h('label', { class: 'check' }, logoutAll, `Auf allen Geräten abmelden (${u.sessions} Sitzung${u.sessions === 1 ? '' : 'en'})`) : null, err),
     foot: [!isNew && u.id !== state.me.id ? h('button', { class: 'btn danger', style: { marginRight: 'auto' }, onclick: remove }, icon('trash', 'sm'), 'Löschen') : null,
       h('button', { class: 'btn', onclick: () => d.close() }, 'Abbrechen'), h('button', { class: 'btn primary', onclick: save }, 'Speichern')],
   });

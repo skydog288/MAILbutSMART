@@ -161,7 +161,8 @@ function connectEvents() {
       if (d.type === 'exists' && d.count > d.prev) notifyNewMail(d);
       retry = 2000;
     });
-    es.onerror = () => { es.close(); setTimeout(open, retry); retry = Math.min(retry * 2, 60000); };
+    // Verbindung weg: Ist die Sitzung beendet (abgemeldet, anderswo beendet), lädt api() bei 401 die Anmeldeseite
+    es.onerror = () => { es.close(); get('/api/accounts').then(() => setTimeout(open, retry), () => setTimeout(open, retry)); retry = Math.min(retry * 2, 60000); };
   };
   open();
 }
