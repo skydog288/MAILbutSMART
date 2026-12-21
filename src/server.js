@@ -34,6 +34,31 @@ if (process.env.TLS_INSECURE === '1') {
   console.warn('[sicherheit] ==================================================================');
 }
 app.disable('x-powered-by');
+
+// ONLY_VIA_PROXY=1: Anfragen nur vom Reverse Proxy (TRUST_PROXY) annehmen. Sonst erreicht jedes Gerät im LAN
+// die Anmeldeseite unverschlüsselt per http://<container-ip>:8080 – Passwörter gingen im Klartext durchs Netz.
+const ONLY_VIA_PROXY = process.env.ONLY_VIA_PROXY === '1';
+if (ONLY_VIA_PROXY && !process.env.TRUST_PROXY) {
+  console.error('[sicherheit] ONLY_VIA_PROXY=1 braucht TRUST_PROXY mit der IP des Reverse Proxys (Node64).');
+  process.exit(1);
+}
+if (ONLY_VIA_PROXY) {
+  const fromProxy = app.get('trust proxy fn');
+  const logged = new Map(); // je Adresse höchstens eine Log-Zeile pro Stunde
+  app.use((req, res, next) => {
+    const addr = req.socket.remoteAddress;
+    if (req.path === '/api/health' || fromProxy(addr, 0)) return next();
+    if (!(Date.now() - (logged.get(addr) || 0) < 3600_000)) {
+      if (logged.size > 1000) logged.clear();
+      logged.set(addr, Date.now());
+      console.warn(`[sicherheit] Direkter Zugriff von ${addr} abgewiesen (ONLY_VIA_PROXY=1).`);
+    }
+    res.status(403);
+    if (req.path.startsWith('/api/')) return res.json({ error: 'Bitte MAILbutSMART über die HTTPS-Adresse aufrufen.' });
+    res.type('html').send('<!doctype html><meta charset="utf-8"><title>MAILbutSMART</title><body style="font-family:system-ui,sans-serif;padding:40px">'
+      + '<h2>Direkter Zugriff gesperrt</h2><p>Bitte MAILbutSMART über die HTTPS-Adresse aufrufen (z.&nbsp;B. https://mail.itbutsmart.de).</p></body>');
+  });
+}
 // Größengrenzen: JSON standardmäßig klein (auch für Anfragen ohne Anmeldung wie /api/login),
 // größer nur dort, wo HTML mit eingebetteten Bildern gespeichert wird (Signaturen, Abwesenheitsnotiz).
 const MB = 1024 * 1024;
