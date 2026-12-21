@@ -125,12 +125,12 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
   // ---------- Inhalt vorbereiten ----------
   const prepare = async () => {
     if (msg && mode === 'draft') {
-      editor.innerHTML = msg.html.replace(/^<div[^>]*>([\s\S]*)<\/div>$/, '$1');
+      editor.innerHTML = cleanHtml(msg.html.replace(/^<div[^>]*>([\s\S]*)<\/div>$/, '$1'));
       await inlineLocalImages(editor);
     } else if (msg) {
       editor.innerHTML = '<div><br></div><div><br></div>';
       const q = h('div', { class: 'mbs-quote' });
-      q.innerHTML = quoteHeader(msg) + (mode === 'forward' ? msg.html : `<blockquote style="margin:0;padding-left:12px;border-left:3px solid #c9d5e5">${msg.html}</blockquote>`);
+      q.innerHTML = quoteHeader(msg) + (mode === 'forward' ? cleanHtml(msg.html) : `<blockquote style="margin:0;padding-left:12px;border-left:3px solid #c9d5e5">${cleanHtml(msg.html)}</blockquote>`);
       await inlineLocalImages(q);
       editor.append(q);
     } else editor.innerHTML = '<div><br></div>';
