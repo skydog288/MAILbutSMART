@@ -3,7 +3,8 @@
   "version": "1.0.0",
   "description": "Webmail im ITbutSMART-Design (IMAP, SMTP, CalDAV)",
   "scripts": {
-    "start": "node src/server.js"
+    "start": "node src/server.js",
+    "test": "node --test --test-reporter=spec test/*.test.mjs"
   },
   "license": "ISC",
   "dependencies": {
@@ -27,5 +28,8 @@
     "ldapjs": "^3.0.7",
     "smtp-server": "^3.22.0"
   },
-  "type": "module"
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  }
 }
