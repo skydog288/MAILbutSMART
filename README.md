@@ -48,6 +48,10 @@ Zwei Designs: dunkles ITbutSMART-Navy oder helles Blau/Weiß im Outlook-Stil –
 - Postfach-Passwörter verschlüsselt mit AES-256-GCM, Schlüssel in `data/secret.key` oder als Docker-Secret
 - Passwörter: mindestens 10 Zeichen und Abgleich mit bekannten Datenlecks (Have I Been Pwned; übertragen werden nur
   die ersten 5 Zeichen des Hashs, nie das Passwort). Ist der Dienst nicht erreichbar, wird das Passwort trotzdem angenommen
+- Ersteinrichtung nur mit Einrichtungscode aus dem Container-Log; Zugriff nur über den Reverse Proxy (`ONLY_VIA_PROXY`)
+- Schutz vor Verbindungen ins interne Netz: Postfach- und CalDAV-Server im Container selbst (localhost), auf Link-Local-Adressen
+  (z. B. 169.254.169.254) und – für normale Benutzer – in privaten Netzen werden abgewiesen. Admins dürfen interne Server eintragen,
+  für alle freigeben lassen sie sich mit `ALLOWED_INTERNAL_HOSTS`
 - Sicherheits-Header (CSP, Permissions-Policy, Cross-Origin-Schutz, HSTS bei HTTPS); Anmelde-Cookie mit `SameSite=Strict`
 - Schutz vor Brute-Force (Zähler bleiben auch nach einem Neustart erhalten, Grenze je IP, je Benutzername und je Kombination) und CSRF
 - Abmeldung nach Inaktivität (Standard 12 Stunden); LDAP-Konten werden stündlich gegen das AD geprüft:
@@ -60,12 +64,18 @@ Zwei Designs: dunkles ITbutSMART-Navy oder helles Blau/Weiß im Outlook-Stil –
    ```bash
    docker compose up -d --build
    ```
-3. `http://192.168.111.48:8080` aufrufen. Beim ersten Start legst du den Administrator an.
+3. In Node64 einen Proxy-Host auf `192.168.111.48:8080` anlegen (siehe unten) und MAILbutSMART über die HTTPS-Adresse aufrufen.
+   Beim ersten Start legst du den Administrator an. Dafür fragt die Seite nach dem **Einrichtungscode** – er steht im Container-Log
+   (`docker logs mailbutsmart` oder in Dockhand unter Logs) und gilt bis zum nächsten Neustart. So kann niemand anderes
+   den Admin anlegen, der die Seite zufällig vor dir öffnet.
 4. Unter **Einstellungen → Postfächer** das Hetzner-Postfach hinzufügen:
    E-Mail-Adresse und Passwort genügen, die Server sind schon voreingestellt.
 
 Der Container hängt im macvlan-Netz `homelab` mit der IP **192.168.111.48**.
-Für den Zugriff von außen in Node64 einen Proxy-Host auf `192.168.111.48:8080` anlegen.
+Für den Zugriff in Node64 einen Proxy-Host auf `192.168.111.48:8080` anlegen.
+Mit `ONLY_VIA_PROXY=1` (Standard in der `compose.yaml`) nimmt der Container nur Anfragen von Node64 (`TRUST_PROXY`) an –
+ein direkter Aufruf per `http://192.168.111.48:8080` wird abgewiesen, damit Passwörter nie unverschlüsselt durchs LAN gehen.
+Wer sich damit ausgesperrt hat (z. B. weil Node64 eine andere IP hat), setzt `ONLY_VIA_PROXY` auf `"0"` und startet den Stack neu.
 Server-Sent Events (Live-Aktualisierung) brauchen keine besondere Proxy-Einstellung.
 HSTS am besten in Node64 aktivieren (dort endet HTTPS). Erscheint nach dem Speichern „Ungültige Anfrage (fremde Herkunft)“,
 reicht der Proxy die Adresse nicht weiter – dann in der `compose.yaml` `ALLOWED_ORIGINS` mit der externen Adresse setzen.
@@ -151,6 +161,9 @@ Neu erzeugen mit `openssl rand -hex 32`.
 | `SECRET_KEY` | – | eigener Schlüssel statt `data/secret.key` (mind. 32 Zeichen) |
 | `SECRET_KEY_FILE` | – | Datei mit dem Schlüssel, z. B. ein Docker-Secret (hat Vorrang) |
 | `TRUST_PROXY` | private Netze | IP des Reverse Proxys (Node64); ohne Angabe kann ein Gerät im LAN seine IP vortäuschen |
+| `ONLY_VIA_PROXY` | aus | `1` nimmt nur Anfragen vom Reverse Proxy (`TRUST_PROXY`) an; in der `compose.yaml` eingeschaltet |
+| `SETUP_TOKEN` | – | fester Einrichtungscode für die Ersteinrichtung (mind. 12 Zeichen); ohne Angabe wird beim Start einer ins Log geschrieben |
+| `ALLOWED_INTERNAL_HOSTS` | – | interne Server, die alle Benutzer als Postfach/CalDAV eintragen dürfen, z. B. `192.168.111.0/24,mail.intern` |
 | `SESSION_IDLE_HOURS` | 12 | Abmeldung nach so vielen Stunden ohne Aktivität |
 | `LDAP_RECHECK_MINUTES` | 60 | wie oft LDAP-Konten während einer Sitzung geprüft werden |
 | `ALLOWED_ORIGINS` | – | weitere erlaubte Adressen, z. B. `https://mail.itbutsmart.de` – nur nötig, falls ändernde Aktionen mit „fremde Herkunft“ abgewiesen werden |

@@ -14,6 +14,7 @@ import * as smtp from './smtp.js';
 import * as cal from './calendar.js';
 import { startAutoreply, isActive } from './autoreply.js';
 import { startBackups } from './backup.js';
+import * as netguard from './netguard.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -453,7 +454,9 @@ function accountInput(b) {
   if (!a.email || !a.imap_host || !a.smtp_host) throw bad('E-Mail-Adresse, IMAP- und SMTP-Server sind Pflicht.');
   return a;
 }
-async function testAccount(a, password) {
+async function testAccount(a, password, userId) {
+  await netguard.checkForUser(a.imap_host, userId, 'Der IMAP-Server');
+  await netguard.checkForUser(a.smtp_host, userId, 'Der SMTP-Server');
   await imap.testImap(imap.imapConfig(a, password)).catch((e) => { throw bad(`IMAP: ${e.message}`, 502); });
   await smtp.testSmtp(smtp.smtpConfig(a, password)).catch((e) => { throw bad(`SMTP: ${e.message}`, 502); });
 }
@@ -463,13 +466,14 @@ app.post('/api/accounts/test', auth, wrap(async (req, res) => {
   const a = accountInput(req.body);
   let pw = req.body.password;
   if (!pw && req.body.id) pw = decrypt(imap.getAccount(req.body.id, req.user.id).password_enc);
-  await testAccount(a, pw);
+  await testAccount(a, pw, req.user.id);
   res.json({ ok: true });
 }));
 app.post('/api/accounts', auth, wrap(async (req, res) => {
   const a = accountInput(req.body);
   if (!req.body.password) throw bad('Bitte das Postfach-Passwort angeben.');
-  if (!req.body.skipTest) await testAccount(a, req.body.password);
+  if (!req.body.skipTest) await testAccount(a, req.body.password, req.user.id);
+  else { await netguard.checkForUser(a.imap_host, req.user.id, 'Der IMAP-Server'); await netguard.checkForUser(a.smtp_host, req.user.id, 'Der SMTP-Server'); }
   const sort = db.prepare('SELECT COALESCE(MAX(sort), 0) + 1 s FROM accounts WHERE user_id = ?').get(req.user.id).s;
   const r = db.prepare(`INSERT INTO accounts (user_id, name, email, sender_name, imap_host, imap_port, imap_secure, smtp_host, smtp_port, smtp_secure, username, password_enc, sort)
     VALUES (@user_id, @name, @email, @sender_name, @imap_host, @imap_port, @imap_secure, @smtp_host, @smtp_port, @smtp_secure, @username, @password_enc, @sort)`)
@@ -486,7 +490,8 @@ app.put('/api/accounts/:id', auth, wrap(async (req, res) => {
   const a = accountInput({ ...old, ...b, imap_secure: b.imap_secure ?? !!old.imap_secure, smtp_secure: b.smtp_secure ?? !!old.smtp_secure });
   const pw = b.password || decrypt(old.password_enc);
   const connChanged = ['imap_host', 'imap_port', 'imap_secure', 'smtp_host', 'smtp_port', 'smtp_secure', 'username'].some((k) => String(a[k]) !== String(old[k])) || !!b.password;
-  if (connChanged && !b.skipTest) await testAccount(a, pw);
+  if (connChanged && !b.skipTest) await testAccount(a, pw, req.user.id);
+  else if (connChanged) { await netguard.checkForUser(a.imap_host, req.user.id, 'Der IMAP-Server'); await netguard.checkForUser(a.smtp_host, req.user.id, 'Der SMTP-Server'); }
   db.prepare(`UPDATE accounts SET name=@name, email=@email, sender_name=@sender_name, imap_host=@imap_host, imap_port=@imap_port, imap_secure=@imap_secure,
     smtp_host=@smtp_host, smtp_port=@smtp_port, smtp_secure=@smtp_secure, username=@username, password_enc=@password_enc WHERE id=@id`)
     .run({ ...a, password_enc: encrypt(pw), id: old.id });
@@ -649,6 +654,7 @@ app.get('/api/caldav', auth, (req, res) => res.json(db.prepare('SELECT id, name,
 app.post('/api/caldav', auth, wrap(async (req, res) => {
   const { name, url, username, password } = req.body || {};
   if (!url || !username || !password) throw bad('Adresse, Benutzername und Passwort sind Pflicht.');
+  await cal.guardDav(url.trim(), req.user.id);
   const client = await cal.davLogin(url.trim(), username.trim(), password);
   const n = (await client.fetchCalendars()).length;
   db.prepare('INSERT INTO caldav (user_id, name, url, username, password_enc) VALUES (?, ?, ?, ?, ?)').run(req.user.id, name || 'CalDAV', url.trim(), username.trim(), encrypt(password));

@@ -2,7 +2,7 @@
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import { db } from './db.js';
-import { imapConfig } from './imap.js';
+import { imapConfig, guardImap } from './imap.js';
 import { sendRaw } from './smtp.js';
 
 const INTERVAL = Number(process.env.AUTOREPLY_INTERVAL || 120) * 1000;
@@ -35,6 +35,7 @@ function shouldSkip(p, account, raw = '') {
 }
 
 async function processAccount(account, r) {
+  await guardImap(account);
   const client = new ImapFlow(imapConfig(account));
   client.on('error', () => {});
   await client.connect();
