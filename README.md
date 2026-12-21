@@ -99,6 +99,17 @@ Voraussetzung: Docker mit Compose (z. B. über Dockhand) und das macvlan-Netz `h
 4. **Postfach hinzufügen** – unter **Einstellungen → Postfächer**. Für Hetzner genügen E-Mail-Adresse und Passwort.
 5. **Node64** – einen Proxy-Host auf `192.168.111.48:8080` anlegen.
 
+> [!NOTE]
+> Die `compose.yaml` ist auf das Homelab zugeschnitten (macvlan-Netz `homelab`, feste IP, Node64 als Reverse Proxy).
+> Ohne macvlan den Block `networks:` beim Dienst und am Ende der Datei entfernen und stattdessen Ports freigeben:
+> ```yaml
+>     ports:
+>       - "8080:8080"
+>       - "8443:8443"
+> ```
+> `TRUST_PROXY` auf die IP des eigenen Reverse Proxys setzen; ohne Reverse Proxy `ACCESS_MODE: local` lassen
+> und `TRUST_PROXY: loopback` eintragen.
+
 > [!TIP]
 > In Dockhand zeigt der Health-Check (`/api/health`), ob die Datenbank antwortet und `/data` beschreibbar ist.
 > Die Antwort enthält keine Version und keine Interna.
