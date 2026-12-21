@@ -201,3 +201,27 @@ Neu erzeugen mit `openssl rand -hex 32`.
 Strg+N Neue E-Mail · Strg+R Antworten · Strg+Umschalt+R Allen antworten · Strg+F Weiterleiten ·
 Entf Löschen · Strg+Q gelesen · Strg+U ungelesen · ↑/↓ blättern · Strg+Enter Senden · Strg+S Entwurf ·
 im Kalender: ←/→ blättern, T heute
+
+## Tests
+
+Bei jedem Push und Pull Request laufen auf GitHub automatisch zwei Prüfungen (`.github/workflows/ci.yml`):
+
+- **Tests:** Ersteinrichtung, Anmeldung, 2FA, LDAP, Zugriffsmodus und HTTPS, Größen-Grenzen, Schutz vor internen Zielen,
+  Serientermine im Kalender, Sicherung und Rücksicherung sowie der echte Mailfluss (Senden, Empfangen, Anhänge, Bcc, Ordner,
+  Entwürfe) gegen einen Test-Mailserver (GreenMail). Dazu `npm audit` auf bekannte Lücken in den Abhängigkeiten.
+- **Docker-Image:** baut das Image und startet es wie in `compose.yaml` – mit Health-Check, HTTPS-Umleitung,
+  Ersteinrichtung, Sicherung und der Rücksicherung genau wie oben beschrieben.
+
+Lokal (Node 22):
+
+```bash
+npm ci && npm test
+```
+
+Der Mailfluss-Test wird übersprungen, wenn kein Test-Mailserver läuft. GreenMail starten (Java nötig):
+
+```bash
+java -Dgreenmail.setup.test.all -Dgreenmail.auth.disabled -Dgreenmail.hostname=127.0.0.1 -Dgreenmail.api.port=8099 -jar greenmail-standalone-2.1.3.jar
+```
+
+Rauchtest für ein gebautes Image: `docker build -t mailbutsmart:test . && bash test/docker-smoke.sh`

@@ -60,7 +60,8 @@ const LARGE_JSON = /^\/api\/(signatures(\/\d+)?|accounts\/\d+\/autoreply)$/;
 app.use((req, res, next) => (LARGE_JSON.test(req.path) ? next() : jsonSmall(req, res, next)));
 // Uploads liegen im Arbeitsspeicher. Darum: Anzahl der Dateien begrenzen und die Gesamtgröße schon
 // vor dem Einlesen am Content-Length-Header prüfen (Anhänge insgesamt + 10 MB für den Text mit eingebetteten Bildern).
-const imageUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 300 * 1024, files: 1, fields: 0 } });
+// defParamCharset utf8: Browser schicken Dateinamen in UTF-8 – sonst würde aus „Prüfbericht.pdf“ „PrÃ¼fbericht.pdf“.
+const imageUpload = multer({ storage: multer.memoryStorage(), defParamCharset: 'utf8', limits: { fileSize: 300 * 1024, files: 1, fields: 0 } });
 function limitUpload(maxBytes, tooLarge) {
   return (req, res, next) => {
     const len = Number(req.headers['content-length']);
@@ -73,7 +74,7 @@ function limitUpload(maxBytes, tooLarge) {
 function mailUpload(req, res, next) {
   const L = req.mailLimits = mailLimits();
   limitUpload((L.maxAttachmentMb + 10) * MB, `Die Anhänge sind zusammen zu groß (höchstens ${L.maxAttachmentMb} MB).`)(req, res, () => {
-    multer({ storage: multer.memoryStorage(), limits: { fileSize: L.maxAttachmentMb * MB, files: L.maxAttachmentFiles, fields: 5, fieldSize: 10 * MB, parts: L.maxAttachmentFiles + 5 } })
+    multer({ storage: multer.memoryStorage(), defParamCharset: 'utf8', limits: { fileSize: L.maxAttachmentMb * MB, files: L.maxAttachmentFiles, fields: 5, fieldSize: 10 * MB, parts: L.maxAttachmentFiles + 5 } })
       .array('files', L.maxAttachmentFiles)(req, res, next);
   });
 }
