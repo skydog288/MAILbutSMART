@@ -15,6 +15,7 @@ Zwei Designs: dunkles ITbutSMART-Navy oder helles Blau/Weiß im Outlook-Stil –
 - Mehrfachauswahl (Strg/Umschalt), Rechtsklick-Menüs, Archivieren, Junk, Drucken, .eml herunterladen
 - Verfassen mit Formatierung, Bildern, Anhängen (auch per Drag & Drop), Cc/Bcc, Adressvorschlägen,
   Wichtigkeit und Lesebestätigung; Antworten mit „AW:“ und Weiterleiten mit „WG:“ wie in Outlook
+- Maximale Größe und Anzahl der Anhänge stellt der Admin unter **Einstellungen → Anhänge** ein (gilt sofort für alle); zu große Dateien werden schon beim Anhängen abgewiesen
 - Entwürfe werden alle 90 Sekunden automatisch gesichert; Hinweis, wenn im Text ein Anhang erwähnt wird, aber keiner dabei ist
 - externe Bilder werden blockiert (Schutz vor Tracking), Mails laufen in einem abgeschotteten Rahmen
 
@@ -156,8 +157,8 @@ Neu erzeugen mit `openssl rand -hex 32`.
 | `HIBP_CHECK` | an | `0` schaltet den Abgleich mit Have I Been Pwned ab |
 | `AUTOREPLY_MAX_PER_DAY` | 50 | maximale Anzahl Abwesenheitsantworten pro Postfach und Tag |
 | `TLS_INSECURE` | – | `1` schaltet die Zertifikatsprüfung für IMAP/SMTP ab – **nur zum Testen**, erzeugt eine Warnung im Log |
-| `MAX_ATTACHMENT_MB` | 25 | maximale Größe eines Anhangs und der Anhänge einer Mail zusammen (dazu bis zu 10 MB für den Text mit eingebetteten Bildern) |
-| `MAX_ATTACHMENT_FILES` | 20 | maximale Anzahl Anhänge pro Mail |
+| `MAX_ATTACHMENT_MB` | 25 | Standard für die maximale Größe der Anhänge einer Mail (dazu bis zu 10 MB für den Text mit eingebetteten Bildern). Admins können den Wert unter **Einstellungen → Anhänge** ändern, das hat Vorrang |
+| `MAX_ATTACHMENT_FILES` | 20 | Standard für die maximale Anzahl Anhänge pro Mail, ebenfalls unter **Einstellungen → Anhänge** änderbar |
 | `BACKUP_KEEP` | 7 | so viele automatische Datenbank-Sicherungen aufheben; `0` schaltet sie ab |
 | `BACKUP_INTERVAL_HOURS` | 24 | Abstand der automatischen Datenbank-Sicherungen |
 | `SESSION_DAYS` | 14 | feste Obergrenze einer Anmeldung, auch bei Aktivität |

@@ -37,8 +37,16 @@ app.disable('x-powered-by');
 // Größengrenzen: JSON standardmäßig klein (auch für Anfragen ohne Anmeldung wie /api/login),
 // größer nur dort, wo HTML mit eingebetteten Bildern gespeichert wird (Signaturen, Abwesenheitsnotiz).
 const MB = 1024 * 1024;
-const MAX_ATTACHMENT_MB = Number(process.env.MAX_ATTACHMENT_MB || 25);
-const MAX_ATTACHMENT_FILES = Number(process.env.MAX_ATTACHMENT_FILES || 20);
+// Anhang-Grenzen: Der Admin stellt sie in den Einstellungen ein (Tabelle config, Schlüssel mail_limits).
+// Solange er nichts gespeichert hat, gelten MAX_ATTACHMENT_MB und MAX_ATTACHMENT_FILES aus der Umgebung.
+const LIMIT_DEFAULTS = { maxAttachmentMb: Number(process.env.MAX_ATTACHMENT_MB || 25), maxAttachmentFiles: Number(process.env.MAX_ATTACHMENT_FILES || 20) };
+const LIMIT_RANGE = { maxAttachmentMb: [1, 200], maxAttachmentFiles: [1, 100] };
+function mailLimits() {
+  let saved = {};
+  const row = db.prepare("SELECT value FROM config WHERE key = 'mail_limits'").get();
+  try { saved = row ? JSON.parse(row.value) : {}; } catch { /* ungültig → Standard */ }
+  return { maxAttachmentMb: saved.maxAttachmentMb ?? LIMIT_DEFAULTS.maxAttachmentMb, maxAttachmentFiles: saved.maxAttachmentFiles ?? LIMIT_DEFAULTS.maxAttachmentFiles, custom: !!row };
+}
 const jsonSmall = express.json({ limit: '100kb' });
 const jsonLarge = express.json({ limit: '5mb' });
 const LARGE_JSON = /^\/api\/(signatures(\/\d+)?|accounts\/\d+\/autoreply)$/;
@@ -46,9 +54,8 @@ const LARGE_JSON = /^\/api\/(signatures(\/\d+)?|accounts\/\d+\/autoreply)$/;
 app.use((req, res, next) => (LARGE_JSON.test(req.path) ? next() : jsonSmall(req, res, next)));
 // Uploads liegen im Arbeitsspeicher. Darum: Anzahl der Dateien begrenzen und die Gesamtgröße schon
 // vor dem Einlesen am Content-Length-Header prüfen (Anhänge insgesamt + 10 MB für den Text mit eingebetteten Bildern).
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_ATTACHMENT_MB * MB, files: MAX_ATTACHMENT_FILES, fields: 5, fieldSize: 10 * MB, parts: MAX_ATTACHMENT_FILES + 5 } });
 const imageUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 300 * 1024, files: 1, fields: 0 } });
-function limitUpload(maxBytes, tooLarge = `Die Anhänge sind zusammen zu groß (höchstens ${MAX_ATTACHMENT_MB} MB).`) {
+function limitUpload(maxBytes, tooLarge) {
   return (req, res, next) => {
     const len = Number(req.headers['content-length']);
     if (!req.headers['content-length'] || !Number.isFinite(len)) return res.status(411).json({ error: 'Die Größe der Anfrage fehlt.' });
@@ -56,7 +63,14 @@ function limitUpload(maxBytes, tooLarge = `Die Anhänge sind zusammen zu groß (
     next();
   };
 }
-const mailUpload = [limitUpload((MAX_ATTACHMENT_MB + 10) * MB), upload.array('files', MAX_ATTACHMENT_FILES)];
+// Grenzen bei jeder Anfrage neu lesen, damit Änderungen des Admins sofort gelten
+function mailUpload(req, res, next) {
+  const L = req.mailLimits = mailLimits();
+  limitUpload((L.maxAttachmentMb + 10) * MB, `Die Anhänge sind zusammen zu groß (höchstens ${L.maxAttachmentMb} MB).`)(req, res, () => {
+    multer({ storage: multer.memoryStorage(), limits: { fileSize: L.maxAttachmentMb * MB, files: L.maxAttachmentFiles, fields: 5, fieldSize: 10 * MB, parts: L.maxAttachmentFiles + 5 } })
+      .array('files', L.maxAttachmentFiles)(req, res, next);
+  });
+}
 
 // ---------- Sicherheits-Header ----------
 app.use((req, res, next) => {
@@ -106,6 +120,7 @@ function publicUser(u) {
   return {
     id: u.id, username: u.username, displayName: u.display_name, isAdmin: !!u.is_admin, totp: !!u.totp_secret,
     totpRequired: totpRequired(u), mustSetupTotp: totpRequired(u) && !u.totp_secret, authSource: u.auth_source, settings: userSettings(u),
+    limits: (({ maxAttachmentMb, maxAttachmentFiles }) => ({ maxAttachmentMb, maxAttachmentFiles }))(mailLimits()),
   };
 }
 
@@ -338,6 +353,26 @@ app.delete('/api/admin/users/:id', auth, admin, (req, res) => {
   res.json({ ok: true });
 });
 
+// ---------- Anhang-Grenzen (Admin) ----------
+app.get('/api/admin/limits', auth, admin, (req, res) => res.json({ ...mailLimits(), defaults: LIMIT_DEFAULTS, range: LIMIT_RANGE }));
+app.put('/api/admin/limits', auth, admin, (req, res) => {
+  const b = req.body || {};
+  if (b.reset) {
+    db.prepare("DELETE FROM config WHERE key = 'mail_limits'").run();
+  } else {
+    const next = {};
+    for (const [k, [min, max]] of Object.entries(LIMIT_RANGE)) {
+      const v = Number(b[k]);
+      if (!Number.isInteger(v) || v < min || v > max) throw bad(k === 'maxAttachmentMb' ? `Die Größe muss eine ganze Zahl zwischen ${min} und ${max} MB sein.` : `Die Anzahl muss zwischen ${min} und ${max} liegen.`);
+      next[k] = v;
+    }
+    db.prepare("INSERT INTO config (key, value) VALUES ('mail_limits', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(next));
+  }
+  const L = mailLimits();
+  console.log(`[admin] ${req.user.username} hat die Anhang-Grenzen geändert: ${L.maxAttachmentMb} MB, ${L.maxAttachmentFiles} Dateien${L.custom ? '' : ' (Standard)'}`);
+  res.json({ ...L, defaults: LIMIT_DEFAULTS, range: LIMIT_RANGE });
+});
+
 // ---------- LDAP / Active Directory (Admin) ----------
 app.get('/api/admin/ldap', auth, admin, (req, res) => res.json(ldap.publicConfig()));
 app.put('/api/admin/ldap', auth, admin, (req, res) => { ldap.saveConfig(req.body || {}); res.json(ldap.publicConfig()); });
@@ -478,13 +513,13 @@ app.post('/api/accounts/:id/messages/archive', auth, wrap(async (req, res) => {
 }));
 
 // Senden & Entwürfe (multipart: Feld "data" = JSON, Dateien = "files")
-app.post('/api/accounts/:id/send', auth, ...mailUpload, wrap(async (req, res) => {
+app.post('/api/accounts/:id/send', auth, mailUpload, wrap(async (req, res) => {
   const data = JSON.parse(req.body.data || '{}');
   if (![...(data.to || []), ...(data.cc || []), ...(data.bcc || [])].length) throw bad('Bitte mindestens einen Empfänger angeben.');
   await smtp.sendMail(acc(req), data, req.files);
   res.json({ ok: true });
 }));
-app.post('/api/accounts/:id/draft', auth, ...mailUpload, wrap(async (req, res) => {
+app.post('/api/accounts/:id/draft', auth, mailUpload, wrap(async (req, res) => {
   res.json(await smtp.saveDraft(acc(req), JSON.parse(req.body.data || '{}'), req.files));
 }));
 
@@ -593,9 +628,10 @@ app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile(path.join(ROOT, 'public/ind
 
 // ---------- Fehlerbehandlung ----------
 app.use((err, req, res, next) => {
+  const L = req.mailLimits || mailLimits();
   const LIMITS = {
-    LIMIT_FILE_SIZE: req.path === '/api/signatures/image' ? 'Das Bild ist zu groß (max. 300 KB) – für Signaturen bitte verkleinern.' : `Ein Anhang ist zu groß (höchstens ${MAX_ATTACHMENT_MB} MB).`,
-    LIMIT_FILE_COUNT: `Zu viele Anhänge (höchstens ${MAX_ATTACHMENT_FILES}).`,
+    LIMIT_FILE_SIZE: req.path === '/api/signatures/image' ? 'Das Bild ist zu groß (max. 300 KB) – für Signaturen bitte verkleinern.' : `Ein Anhang ist zu groß (höchstens ${L.maxAttachmentMb} MB).`,
+    LIMIT_FILE_COUNT: `Zu viele Anhänge (höchstens ${L.maxAttachmentFiles}).`,
     LIMIT_FIELD_VALUE: 'Der Text der Nachricht ist zu groß – bitte weniger oder kleinere eingebettete Bilder verwenden.',
     LIMIT_PART_COUNT: 'Die Anfrage enthält zu viele Teile.', LIMIT_FIELD_COUNT: 'Die Anfrage enthält zu viele Felder.', LIMIT_UNEXPECTED_FILE: 'Unerwartete Datei in der Anfrage.',
   };

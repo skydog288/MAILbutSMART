@@ -21,7 +21,7 @@ export function openSettings(tab = 'general', opts = {}) {
   const tabs = [
     ['general', 'Allgemein', 'sliders'], ['accounts', 'Postfächer', 'server'], ['signatures', 'Signaturen', 'sign'],
     ['autoreply', 'Abwesenheit', 'plane'], ['calendars', 'Kalender', 'calendar'], ['security', 'Sicherheit', 'shield'],
-    ...(state.me.isAdmin ? [['users', 'Benutzer', 'users'], ['ldap', 'LDAP / AD', 'server']] : []),
+    ...(state.me.isAdmin ? [['users', 'Benutzer', 'users'], ['limits', 'Anhänge', 'clip'], ['ldap', 'LDAP / AD', 'server']] : []),
   ];
   const section = h('section');
   const navBtns = tabs.map(([k, l, ic]) => h('button', { 'data-k': k, onclick: () => show(k) }, icon(ic), l));
@@ -335,6 +335,30 @@ PAGES.ldap = async (sec) => {
         h('div', { class: 'small muted' }, 'Administratoren müssen die Zwei-Faktor-Anmeldung immer einrichten – auch wenn sie über LDAP kommen. Deaktivierte AD-Konten werden abgewiesen.')),
       h('div', { class: 'card stack' }, h('div', { class: 't' }, 'Testen'), h('div', { class: 'row', style: { flexWrap: 'wrap' } }, testUser, testBtn), out),
       h('div', {}, h('button', { class: 'btn primary', onclick: save }, 'Speichern'))));
+};
+
+// ---------- Anhang-Grenzen (Admin) ----------
+PAGES.limits = async (sec) => {
+  const c = await get('/api/admin/limits');
+  const num = (k) => h('input', { class: 'input', type: 'number', min: c.range[k][0], max: c.range[k][1], step: 1, value: c[k], style: { maxWidth: '140px' } });
+  const mb = num('maxAttachmentMb'), files = num('maxAttachmentFiles');
+  const apply = (r) => { state.me.limits = { maxAttachmentMb: r.maxAttachmentMb, maxAttachmentFiles: r.maxAttachmentFiles }; PAGES.limits(sec); };
+  const save = async () => {
+    try { apply(await put('/api/admin/limits', { maxAttachmentMb: Number(mb.value), maxAttachmentFiles: Number(files.value) })); toast('Anhang-Grenzen gespeichert'); } catch (e) { fail(e); }
+  };
+  const reset = async () => {
+    try { apply(await put('/api/admin/limits', { reset: true })); toast('Standardwerte wiederhergestellt'); } catch (e) { fail(e); }
+  };
+  fill(sec, ...head('Anhänge', 'Wie groß die Anhänge einer E-Mail sein dürfen. Die Grenze gilt für alle Benutzer und sofort – auch für Entwürfe.'),
+    h('div', { class: 'stack', style: { maxWidth: '560px' } },
+      h('div', { class: 'card stack' },
+        h('label', { class: 'field' }, `Maximale Größe der Anhänge einer E-Mail (MB, ${c.range.maxAttachmentMb[0]}–${c.range.maxAttachmentMb[1]})`, mb),
+        h('label', { class: 'field' }, `Maximale Anzahl Anhänge pro E-Mail (${c.range.maxAttachmentFiles[0]}–${c.range.maxAttachmentFiles[1]})`, files),
+        h('div', { class: 'small muted' }, c.custom
+          ? `Eigene Einstellung aktiv. Standard aus der Container-Konfiguration: ${c.defaults.maxAttachmentMb} MB, ${c.defaults.maxAttachmentFiles} Anhänge.`
+          : 'Es gelten die Standardwerte aus der Container-Konfiguration (MAX_ATTACHMENT_MB, MAX_ATTACHMENT_FILES).')),
+      h('div', { class: 'banner' }, icon('info'), 'Auch der Mailserver hat eine Obergrenze für die Größe einer Nachricht, und beim Versand werden Anhänge um etwa ein Drittel größer. Den Wert hier am besten etwas unter der Grenze des Mailservers wählen, sonst lehnt er große Mails beim Senden ab.'),
+      h('div', { class: 'row' }, h('button', { class: 'btn primary', onclick: save }, 'Speichern'), c.custom ? h('button', { class: 'btn', onclick: reset }, 'Auf Standard zurücksetzen') : null)));
 };
 
 // ---------- Dialog: Postfach ----------
