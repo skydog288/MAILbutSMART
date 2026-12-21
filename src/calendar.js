@@ -3,6 +3,7 @@ import { DAVClient } from 'tsdav';
 import ICAL from 'ical.js';
 import crypto from 'node:crypto';
 import { db, decrypt } from './db.js';
+import { checkHost, allowPrivateFor } from './netguard.js';
 
 const TZ = process.env.TZ || 'Europe/Berlin';
 const PALETTE = ['#F28C28', '#8FB8E8', '#5FC9A4', '#E36F8F', '#B79CF2', '#F2C94C', '#6FD0E3'];
@@ -32,6 +33,14 @@ const unb64 = (s) => Buffer.from(s, 'base64url').toString();
 // ---------- CalDAV-Clients ----------
 const clients = new Map(); // caldavId -> { client, calendars, at }
 
+// CalDAV-Adresse prüfen: nur http(s) und kein Ziel im Container bzw. (für Nicht-Admins) im internen Netz
+export async function guardDav(url, userId) {
+  let u;
+  try { u = new URL(url); } catch { throw Object.assign(new Error('Ungültige CalDAV-Adresse.'), { status: 400 }); }
+  if (!/^https?:$/.test(u.protocol)) throw Object.assign(new Error('Die CalDAV-Adresse muss mit https:// beginnen.'), { status: 400 });
+  await checkHost(u.hostname, { allowPrivate: allowPrivateFor(userId), label: 'Der CalDAV-Server' });
+}
+
 export async function davLogin(url, username, password) {
   const client = new DAVClient({ serverUrl: url, credentials: { username, password }, authMethod: 'Basic', defaultAccountType: 'caldav' });
   try { await client.login(); } catch (e) {
@@ -44,6 +53,7 @@ export async function davLogin(url, username, password) {
 async function davFor(src) {
   const c = clients.get(src.id);
   if (c && Date.now() - c.at < 600_000) return c;
+  await guardDav(src.url, src.user_id);
   const client = await davLogin(src.url, src.username, decrypt(src.password_enc));
   const calendars = (await client.fetchCalendars()).filter((cal) => !cal.components || cal.components.includes('VEVENT'));
   const entry = { client, calendars, at: Date.now() };

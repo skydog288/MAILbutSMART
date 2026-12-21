@@ -4,6 +4,7 @@ import { simpleParser } from 'mailparser';
 import sanitizeHtml from 'sanitize-html';
 import { EventEmitter } from 'node:events';
 import { db, decrypt } from './db.js';
+import { checkHost, allowPrivateFor } from './netguard.js';
 
 export const events = new EventEmitter();
 events.setMaxListeners(0);
@@ -26,6 +27,9 @@ export function imapConfig(a, password) {
   };
 }
 
+// Vor jedem Verbindungsaufbau: Ziel darf nicht im Container oder (für Nicht-Admins) im internen Netz liegen
+export const guardImap = (a) => checkHost(a.imap_host, { allowPrivate: allowPrivateFor(a.user_id), label: 'Der IMAP-Server' });
+
 // ---------- Verbindungs-Pool (eine Arbeitsverbindung je Konto) ----------
 const pool = new Map(); // accountId -> { client, connecting, lastUse }
 
@@ -35,8 +39,10 @@ export async function getClient(account) {
   if (entry?.connecting) return entry.connecting;
   const client = new ImapFlow(imapConfig(account));
   entry = { client, lastUse: Date.now() };
-  entry.connecting = client.connect().then(() => { entry.connecting = null; return client; })
-    .catch((err) => { pool.delete(account.id); throw friendlyError(err); });
+  entry.connecting = guardImap(account)
+    .then(() => client.connect().catch((err) => { throw friendlyError(err); }))
+    .then(() => { entry.connecting = null; return client; })
+    .catch((err) => { pool.delete(account.id); throw err; });
   client.on('error', () => {});
   client.on('close', () => { if (pool.get(account.id)?.client === client) pool.delete(account.id); });
   pool.set(account.id, entry);
@@ -356,6 +362,10 @@ export function startWatcher(account) {
   watchers.set(account.id, w);
   const run = async () => {
     while (!w.stopped) {
+      try { await guardImap(account); } catch (e) {
+        console.warn(`[imap] Überwachung für ${account.email} beendet: ${e.message}`);
+        stopWatcher(account.id); return;
+      }
       const client = new ImapFlow(imapConfig(account));
       w.client = client;
       client.on('error', () => {});

@@ -10,6 +10,16 @@ services:
       MAX_ATTACHMENT_MB: 25
       # IP des Reverse Proxys (Node64) – nur er darf die echte Client-IP weitergeben
       TRUST_PROXY: "loopback, 192.168.111.15"
+      # Zugriff: local = über Node64 und direkt aus dem lokalen Netz · proxy = nur über Node64 · open = ohne Einschränkung
+      ACCESS_MODE: local
+      # Direkter Zugriff im LAN verschlüsselt: http://192.168.111.48:8080 leitet auf https://192.168.111.48:8443 um
+      # (selbst signiertes Zertifikat – Browser-Warnung einmal bestätigen). Zeile entfernen = direkt per HTTP.
+      HTTPS_PORT: 8443
+      # Optional: nur diese Netze dürfen direkt zugreifen (Standard: alle privaten Netze) und weitere Namen fürs Zertifikat
+      # LOCAL_NETWORKS: "192.168.111.0/24, 192.168.1.0/24"
+      # LOCAL_HOSTNAMES: "mailbutsmart.lan"
+      # Optional: interne Mail-/CalDAV-Server, die auch normale Benutzer eintragen dürfen (Admins dürfen das immer)
+      # ALLOWED_INTERNAL_HOSTS: "192.168.111.0/24"
       # Abmeldung nach Inaktivität (Stunden) und feste Obergrenze einer Anmeldung (Tage)
       SESSION_IDLE_HOURS: 12
       SESSION_DAYS: 14

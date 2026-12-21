@@ -14,6 +14,8 @@ import * as smtp from './smtp.js';
 import * as cal from './calendar.js';
 import { startAutoreply, isActive } from './autoreply.js';
 import { startBackups } from './backup.js';
+import * as netguard from './netguard.js';
+import * as access from './access.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -34,6 +36,10 @@ if (process.env.TLS_INSECURE === '1') {
   console.warn('[sicherheit] ==================================================================');
 }
 app.disable('x-powered-by');
+
+// Zugriffsmodus (ACCESS_MODE: open/local/proxy) und lokaler HTTPS-Port – siehe src/access.js
+access.checkConfig();
+app.use(access.middleware(app));
 // Größengrenzen: JSON standardmäßig klein (auch für Anfragen ohne Anmeldung wie /api/login),
 // größer nur dort, wo HTML mit eingebetteten Bildern gespeichert wird (Signaturen, Abwesenheitsnotiz).
 const MB = 1024 * 1024;
@@ -80,8 +86,9 @@ app.use((req, res, next) => {
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-  // HSTS nur, wenn die Anfrage per HTTPS kam (hinter Node64: X-Forwarded-Proto) – sonst würde HTTP-Zugriff im LAN gesperrt
-  if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  // HSTS nur, wenn die Anfrage per HTTPS über den Reverse Proxy kam (X-Forwarded-Proto). Nicht beim lokalen HTTPS-Port:
+  // Mit selbst signiertem Zertifikat ließe sich die Warnung des Browsers sonst nicht mehr wegklicken.
+  if (req.secure && !req.socket.encrypted) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data:; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'");
   next();
 });
@@ -211,14 +218,45 @@ function throttle(ip, username) {
 }
 const clearAttempts = (ip, username) => db.prepare('DELETE FROM login_attempts WHERE key IN (?, ?)').run(`ipuser|${ip}|${username}`, `user|${username}`);
 
-app.get('/api/setup-status', (req, res) => res.json({ needsSetup: db.prepare('SELECT COUNT(*) n FROM users').get().n === 0, ldap: ldap.getConfig().enabled }));
+// Ersteinrichtung nur mit Einrichtungscode: Er steht beim Start im Container-Log (oder kommt aus SETUP_TOKEN).
+// Ohne ihn könnte jeder, der die Seite vor dir öffnet, sich selbst zum Administrator machen.
+const needsSetup = () => db.prepare('SELECT COUNT(*) n FROM users').get().n === 0;
+const normToken = (t) => String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+let setupToken = null;
+function announceSetupToken() {
+  if (!needsSetup()) return;
+  if (process.env.SETUP_TOKEN) {
+    if (normToken(process.env.SETUP_TOKEN).length < 12) { console.error('[sicherheit] SETUP_TOKEN ist zu kurz (mindestens 12 Buchstaben/Ziffern).'); process.exit(1); }
+    setupToken = normToken(process.env.SETUP_TOKEN);
+    console.log('[einrichtung] Ersteinrichtung offen – Einrichtungscode ist der Wert von SETUP_TOKEN.');
+    return;
+  }
+  const ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // ohne 0/O und 1/I
+  const raw = Array.from(crypto.randomBytes(16), (b) => ALPHA[b % 32]).join('');
+  setupToken = raw;
+  console.log('[einrichtung] ==================================================================');
+  console.log(`[einrichtung] Einrichtungscode: ${raw.match(/.{4}/g).join('-')}`);
+  console.log('[einrichtung] Wird bei der Ersteinrichtung abgefragt und gilt bis zum nächsten Neustart.');
+  console.log('[einrichtung] ==================================================================');
+}
+
+app.get('/api/setup-status', (req, res) => res.json({ needsSetup: needsSetup(), ldap: ldap.getConfig().enabled }));
 
 app.post('/api/setup', wrap(async (req, res) => {
-  if (db.prepare('SELECT COUNT(*) n FROM users').get().n > 0) throw bad('Bereits eingerichtet', 409);
+  if (!needsSetup()) throw bad('Bereits eingerichtet', 409);
+  throttle(req.ip, '#setup');
+  const given = Buffer.from(normToken(req.body?.setupToken));
+  const want = Buffer.from(setupToken || '');
+  if (!setupToken || given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
+    console.warn(`[sicherheit] Ersteinrichtung mit falschem Einrichtungscode von ${req.ip}`);
+    throw bad('Der Einrichtungscode ist falsch. Er steht im Container-Log (docker logs mailbutsmart).', 403);
+  }
   const { username, password, displayName } = req.body || {};
   if (!username) throw bad('Benutzername angeben.');
   await checkPassword(password);
   const r = db.prepare('INSERT INTO users (username, display_name, password_hash, is_admin) VALUES (?, ?, ?, 1)').run(username.trim(), displayName || username, bcrypt.hashSync(password, 12));
+  setupToken = null;
+  console.log(`[einrichtung] Administrator ${username.trim()} angelegt – Ersteinrichtung abgeschlossen.`);
   setSession(req, res, r.lastInsertRowid);
   res.json({ ok: true });
 }));
@@ -397,7 +435,9 @@ function accountInput(b) {
   if (!a.email || !a.imap_host || !a.smtp_host) throw bad('E-Mail-Adresse, IMAP- und SMTP-Server sind Pflicht.');
   return a;
 }
-async function testAccount(a, password) {
+async function testAccount(a, password, userId) {
+  await netguard.checkForUser(a.imap_host, userId, 'Der IMAP-Server');
+  await netguard.checkForUser(a.smtp_host, userId, 'Der SMTP-Server');
   await imap.testImap(imap.imapConfig(a, password)).catch((e) => { throw bad(`IMAP: ${e.message}`, 502); });
   await smtp.testSmtp(smtp.smtpConfig(a, password)).catch((e) => { throw bad(`SMTP: ${e.message}`, 502); });
 }
@@ -407,13 +447,14 @@ app.post('/api/accounts/test', auth, wrap(async (req, res) => {
   const a = accountInput(req.body);
   let pw = req.body.password;
   if (!pw && req.body.id) pw = decrypt(imap.getAccount(req.body.id, req.user.id).password_enc);
-  await testAccount(a, pw);
+  await testAccount(a, pw, req.user.id);
   res.json({ ok: true });
 }));
 app.post('/api/accounts', auth, wrap(async (req, res) => {
   const a = accountInput(req.body);
   if (!req.body.password) throw bad('Bitte das Postfach-Passwort angeben.');
-  if (!req.body.skipTest) await testAccount(a, req.body.password);
+  if (!req.body.skipTest) await testAccount(a, req.body.password, req.user.id);
+  else { await netguard.checkForUser(a.imap_host, req.user.id, 'Der IMAP-Server'); await netguard.checkForUser(a.smtp_host, req.user.id, 'Der SMTP-Server'); }
   const sort = db.prepare('SELECT COALESCE(MAX(sort), 0) + 1 s FROM accounts WHERE user_id = ?').get(req.user.id).s;
   const r = db.prepare(`INSERT INTO accounts (user_id, name, email, sender_name, imap_host, imap_port, imap_secure, smtp_host, smtp_port, smtp_secure, username, password_enc, sort)
     VALUES (@user_id, @name, @email, @sender_name, @imap_host, @imap_port, @imap_secure, @smtp_host, @smtp_port, @smtp_secure, @username, @password_enc, @sort)`)
@@ -430,7 +471,8 @@ app.put('/api/accounts/:id', auth, wrap(async (req, res) => {
   const a = accountInput({ ...old, ...b, imap_secure: b.imap_secure ?? !!old.imap_secure, smtp_secure: b.smtp_secure ?? !!old.smtp_secure });
   const pw = b.password || decrypt(old.password_enc);
   const connChanged = ['imap_host', 'imap_port', 'imap_secure', 'smtp_host', 'smtp_port', 'smtp_secure', 'username'].some((k) => String(a[k]) !== String(old[k])) || !!b.password;
-  if (connChanged && !b.skipTest) await testAccount(a, pw);
+  if (connChanged && !b.skipTest) await testAccount(a, pw, req.user.id);
+  else if (connChanged) { await netguard.checkForUser(a.imap_host, req.user.id, 'Der IMAP-Server'); await netguard.checkForUser(a.smtp_host, req.user.id, 'Der SMTP-Server'); }
   db.prepare(`UPDATE accounts SET name=@name, email=@email, sender_name=@sender_name, imap_host=@imap_host, imap_port=@imap_port, imap_secure=@imap_secure,
     smtp_host=@smtp_host, smtp_port=@smtp_port, smtp_secure=@smtp_secure, username=@username, password_enc=@password_enc WHERE id=@id`)
     .run({ ...a, password_enc: encrypt(pw), id: old.id });
@@ -593,6 +635,7 @@ app.get('/api/caldav', auth, (req, res) => res.json(db.prepare('SELECT id, name,
 app.post('/api/caldav', auth, wrap(async (req, res) => {
   const { name, url, username, password } = req.body || {};
   if (!url || !username || !password) throw bad('Adresse, Benutzername und Passwort sind Pflicht.');
+  await cal.guardDav(url.trim(), req.user.id);
   const client = await cal.davLogin(url.trim(), username.trim(), password);
   const n = (await client.fetchCalendars()).length;
   db.prepare('INSERT INTO caldav (user_id, name, url, username, password_enc) VALUES (?, ?, ?, ?, ?)').run(req.user.id, name || 'CalDAV', url.trim(), username.trim(), encrypt(password));
@@ -642,8 +685,10 @@ app.use((err, req, res, next) => {
   res.status(status).json({ error: msg });
 });
 
+access.startHttps(app);
 app.listen(PORT, () => {
   console.log(`MAILbutSMART läuft auf Port ${PORT}`);
+  announceSetupToken();
   startAutoreply();
   startBackups();
 });

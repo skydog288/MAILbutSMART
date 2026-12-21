@@ -3,6 +3,7 @@ import nodemailer from 'nodemailer';
 import crypto from 'node:crypto';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import { decrypt, db } from './db.js';
+import { checkHost, allowPrivateFor } from './netguard.js';
 import { appendMessage, ensureSpecialFolder, setFlags, getAttachment, friendlyError } from './imap.js';
 
 export function smtpConfig(a, password) {
@@ -14,6 +15,8 @@ export function smtpConfig(a, password) {
     connectionTimeout: 20000,
   };
 }
+
+export const guardSmtp = (a) => checkHost(a.smtp_host, { allowPrivate: allowPrivateFor(a.user_id), label: 'Der SMTP-Server' });
 
 export async function testSmtp(cfg) {
   const t = nodemailer.createTransport(cfg);
@@ -74,6 +77,7 @@ export async function sendMail(account, data, files) {
   mail.date = new Date();
   const raw = await compile(mail);            // ohne Bcc – geht an die Empfänger
   const rawSent = await compile(mail, true);  // mit Bcc – nur für „Gesendete Elemente“
+  await guardSmtp(account);
   const t = nodemailer.createTransport(smtpConfig(account));
   try {
     await t.sendMail({ envelope: { from: account.email, to: [...fmt(data.to), ...fmt(data.cc), ...fmt(data.bcc)].map((r) => r.address || r) }, raw });
@@ -115,6 +119,7 @@ export function rememberRecipients(userId, list) {
 
 // Direktversand ohne Ablage (für automatische Antworten)
 export async function sendRaw(account, mail) {
+  await guardSmtp(account);
   const t = nodemailer.createTransport(smtpConfig(account));
   try { await t.sendMail(mail); } finally { t.close(); }
 }

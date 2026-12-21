@@ -18,21 +18,23 @@ async function boot() {
 // ---------- Ersteinrichtung ----------
 function renderSetup() {
   const err = h('div', { class: 'err' });
-  const f = { displayName: h('input', { class: 'input', placeholder: 'z. B. Max Mustermann' }), username: h('input', { class: 'input', autocomplete: 'username' }), password: h('input', { class: 'input', type: 'password', autocomplete: 'new-password' }), password2: h('input', { class: 'input', type: 'password', autocomplete: 'new-password' }) };
+  const f = { setupToken: h('input', { class: 'input', placeholder: 'XXXX-XXXX-XXXX-XXXX', autocomplete: 'off', spellcheck: 'false', style: { fontFamily: 'monospace', letterSpacing: '1px' } }), displayName: h('input', { class: 'input', placeholder: 'z. B. Max Mustermann' }), username: h('input', { class: 'input', autocomplete: 'username' }), password: h('input', { class: 'input', type: 'password', autocomplete: 'new-password' }), password2: h('input', { class: 'input', type: 'password', autocomplete: 'new-password' }) };
   const submit = async (e) => {
     e.preventDefault(); err.textContent = '';
     if (f.password.value !== f.password2.value) { err.textContent = 'Die Passwörter stimmen nicht überein.'; return; }
-    try { await post('/api/setup', { displayName: f.displayName.value, username: f.username.value, password: f.password.value }); location.reload(); } catch (e2) { err.textContent = e2.message; }
+    try { await post('/api/setup', { setupToken: f.setupToken.value, displayName: f.displayName.value, username: f.username.value, password: f.password.value }); location.reload(); } catch (e2) { err.textContent = e2.message; }
   };
   root.replaceChildren(h('div', { class: 'auth' }, themeToggle('auth-theme'), h('form', { class: 'auth-card stack', onsubmit: submit },
     logo(), h('h2', {}, 'Ersteinrichtung – Administrator anlegen'),
+    h('label', { class: 'field' }, 'Einrichtungscode', f.setupToken),
+    h('div', { class: 'small muted' }, 'Der Code steht im Container-Log, z. B. mit „docker logs mailbutsmart“ oder in Dockhand unter Logs.'),
     h('label', { class: 'field' }, 'Anzeigename', f.displayName),
     h('label', { class: 'field' }, 'Benutzername', f.username),
     h('label', { class: 'field' }, 'Passwort (mind. 10 Zeichen)', f.password),
     h('label', { class: 'field' }, 'Passwort wiederholen', f.password2),
     err, h('button', { class: 'btn primary' }, 'Einrichten'),
     h('div', { class: 'auth-foot' }, 'ITbutSMART · Lösungen statt Meetings'))));
-  f.displayName.focus();
+  f.setupToken.focus();
 }
 
 // ---------- Pflicht-Einrichtung der Zwei-Faktor-Anmeldung ----------
