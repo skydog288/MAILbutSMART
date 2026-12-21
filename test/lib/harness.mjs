@@ -22,7 +22,7 @@ export async function startServer(env = {}, { expectExit = false } = {}) {
   const dataDir = env.DATA_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'mbs-test-'));
   const port = await freePort();
   const base = { ...process.env, PORT: String(port), HIBP_CHECK: '0', TRUST_PROXY: '10.255.255.1', NODE_ENV: 'test' };
-  for (const k of ['ACCESS_MODE', 'HTTPS_PORT', 'LOCAL_NETWORKS', 'SETUP_TOKEN', 'SECRET_KEY', 'SECRET_KEY_FILE', 'ALLOWED_INTERNAL_HOSTS', 'BACKUP_KEEP']) delete base[k];
+  for (const k of ['ACCESS_MODE', 'HTTPS_PORT', 'LOCAL_NETWORKS', 'SETUP_TOKEN', 'SECRET_KEY', 'SECRET_KEY_FILE', 'SECRET_KEY_PREVIOUS', 'SECRET_KEY_PREVIOUS_FILE', 'ALLOWED_INTERNAL_HOSTS', 'BACKUP_KEEP', 'AUDIT_DAYS', 'APP_VERSION']) delete base[k];
   const fullEnv = { ...base, ...env, DATA_DIR: dataDir };
   for (const [k, v] of Object.entries(fullEnv)) if (v === undefined) delete fullEnv[k];
 
@@ -34,9 +34,12 @@ export async function startServer(env = {}, { expectExit = false } = {}) {
 
   const srv = {
     port, dataDir, child, url: `http://127.0.0.1:${port}`, get log() { return log; },
+    // Beendet den Server wie `docker stop` (SIGTERM) und liefert den Exit-Code
     async stop({ keepData = false } = {}) {
-      if (child.exitCode === null) { child.kill('SIGTERM'); await exited; }
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+      const code = await exited;
       if (!keepData) fs.rmSync(dataDir, { recursive: true, force: true });
+      return code;
     },
     setupToken() { return log.match(/Einrichtungscode: ([A-Z0-9-]+)/)?.[1]; },
   };

@@ -127,6 +127,9 @@ test('HTML-Mails werden bereinigt, externe Bilder blockiert', { skip }, async ()
 
 test('Ordner anlegen, verschieben, markieren, löschen', { skip }, async () => {
   const { path: folder } = ok(await user.post(`/api/accounts/${account.id}/folders`, { name: `Projekt-${run}` }));
+  // Leerer Ordner: „Ordner leeren“ und „alle als gelesen markieren“ dürfen keinen Fehler liefern
+  ok(await user.post(`/api/accounts/${account.id}/folders/empty`, { path: folder }));
+  ok(await user.post(`/api/accounts/${account.id}/folders/read`, { path: folder }));
   const m = (await inbox(account)).messages.find((x) => x.subject === `Test ${run}`);
   ok(await user.post(`/api/accounts/${account.id}/messages/flags`, { folder: 'INBOX', uids: [m.uid], flagged: true, seen: false }));
   let cur = (await inbox(account)).messages.find((x) => x.uid === m.uid);
@@ -159,4 +162,16 @@ test('Fremde Konten sind nicht erreichbar', { skip }, async () => {
   const r = await stranger.get(`/api/accounts/${account.id}/messages?folder=INBOX`);
   assert.equal(r.status, 404);
   assert.deepEqual(ok(await stranger.get('/api/accounts')), []);
+});
+
+test('Beenden mit offenen IMAP-Verbindungen und Postfach-Überwachung', { skip }, async () => {
+  // Live-Verbindung startet die IDLE-Überwachung, die Ordnerliste nutzt die Arbeitsverbindung
+  const r = await fetch(`${srv.url}/api/events`, { headers: { cookie: user.cookie } });
+  ok(await user.get(`/api/accounts/${account.id}/folders`));
+  await new Promise((res) => setTimeout(res, 500));
+  const started = Date.now();
+  const code = await srv.stop();
+  assert.equal(code, 0, srv.log);
+  assert.ok(Date.now() - started < 5000, `Beenden dauerte ${Date.now() - started} ms`);
+  await r.body.cancel().catch(() => {});
 });

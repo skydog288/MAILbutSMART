@@ -157,7 +157,8 @@ export async function deleteFolder(account, path) {
   await client.mailboxDelete(path);
 }
 export async function emptyFolder(account, path) {
-  await withMailbox(account, path, (c) => c.messageDelete('1:*'));
+  // Leerer Ordner: nichts zu tun – manche Server lehnen „1:*“ ohne Nachrichten als ungültigen Bereich ab
+  await withMailbox(account, path, (c) => (c.mailbox?.exists ? c.messageDelete('1:*') : null));
 }
 
 // ---------- Nachrichtenliste ----------
@@ -333,7 +334,7 @@ export async function setFlags(account, folder, uids, { seen, flagged, answered 
 }
 
 export async function markAllSeen(account, folder) {
-  await withMailbox(account, folder, (c) => c.messageFlagsAdd('1:*', ['\\Seen']));
+  await withMailbox(account, folder, (c) => (c.mailbox?.exists ? c.messageFlagsAdd('1:*', ['\\Seen']) : null));
 }
 
 export async function moveMessages(account, folder, uids, target) {
@@ -393,4 +394,13 @@ function stopWatcher(accountId) {
   if (!w) return;
   w.stopped = true; watchers.delete(accountId);
   w.client?.logout().catch(() => {});
+}
+
+// ---------- Beim Herunterfahren alle Verbindungen sauber abmelden ----------
+export async function closeAll(timeoutMs = 3000) {
+  const clients = [...[...pool.values()].map((e) => e.client), ...[...watchers.values()].map((w) => { w.stopped = true; return w.client; })].filter(Boolean);
+  pool.clear(); watchers.clear();
+  const done = Promise.allSettled(clients.map((c) => c.logout()));
+  await Promise.race([done, new Promise((r) => setTimeout(r, timeoutMs).unref())]);
+  for (const c of clients) { try { c.close(); } catch { /* schon zu */ } }
 }

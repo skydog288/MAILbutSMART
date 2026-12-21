@@ -1,10 +1,32 @@
 # MAILbutSMART – Stack für Dockhand / docker compose
 services:
   mailbutsmart:
+    # Selbst bauen aus diesem Repository. Sobald es ein Release gibt, besser das fertige Image mit fester Version nehmen:
+    # die beiden Zeilen durch „image: ghcr.io/skydog288/mailbutsmart:1“ ersetzen (1 = alle 1.x-Updates,
+    # 1.2 = nur Fehlerbehebungen, 1.2.0 = genau diese Version). Siehe README, „Updates und Versionen“.
     build: .
     image: mailbutsmart:latest
     container_name: mailbutsmart
     restart: unless-stopped
+    # Härtung: Dateisystem schreibgeschützt (geschrieben wird nur in /data und /tmp), keine Linux-Capabilities,
+    # keine Rechteausweitung, Grenzen für Speicher und Prozesse
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Anhänge liegen beim Senden im Speicher – bei Anhang-Grenzen über 100 MB das Limit erhöhen
+    mem_limit: 1g
+    pids_limit: 200
+    # Zeit für sauberes Beenden (laufende Sendungen abschließen, Datenbank schließen)
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
     environment:
       TZ: Europe/Berlin
       MAX_ATTACHMENT_MB: 25

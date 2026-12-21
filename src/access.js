@@ -120,7 +120,7 @@ export async function startHttps(app) {
     return;
   }
   const fp = new crypto.X509Certificate(tls.cert).fingerprint256;
-  https.createServer({ ...tls, minVersion: 'TLSv1.2' }, app).listen(HTTPS_PORT, () => {
+  return https.createServer({ ...tls, minVersion: 'TLSv1.2' }, app).listen(HTTPS_PORT, () => {
     console.log(`[zugriff] HTTPS auf Port ${HTTPS_PORT} · Fingerabdruck (SHA-256): ${fp}`);
   });
 }

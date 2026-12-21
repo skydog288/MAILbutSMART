@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Rauchtest für das Docker-Image: startet den Container wie in compose.yaml (lokaler Modus + HTTPS-Port) und prüft
-# Health-Check, Umleitung auf HTTPS, Ersteinrichtung mit Einrichtungscode, Sicherung und die Rücksicherung aus dem README.
+# Health-Check, Umleitung auf HTTPS, Ersteinrichtung mit Einrichtungscode, Sicherung, die Rücksicherung aus dem README
+# und sauberes Beenden. Gehärtet wie in compose.yaml: schreibgeschützt, ohne Capabilities, mit Speicher- und Prozessgrenze.
 #   bash test/docker-smoke.sh [image]     (Standard: mailbutsmart:test)
 set -euo pipefail
 IMAGE=${1:-mailbutsmart:test}
@@ -15,6 +16,7 @@ ok() { echo "ok - $*"; }
 
 start() {
   docker run -d --name "$NAME" -v "$VOL:/data" -p "127.0.0.1:$HTTP:8080" -p "127.0.0.1:$HTTPS:8443" \
+    --read-only --tmpfs /tmp:size=64m --cap-drop ALL --security-opt no-new-privileges:true --memory 1g --pids-limit 200 \
     -e ACCESS_MODE=local -e TRUST_PROXY=192.0.2.15 -e HTTPS_PORT=8443 -e HIBP_CHECK=0 "$IMAGE" >/dev/null
   # Der Docker-Health-Check läuft erst nach 30 s – vorher reicht es, dass die App antwortet
   for _ in $(seq 60); do
@@ -35,6 +37,9 @@ ok "Start, Log mit Zugriffsmodus, Fingerabdruck und Einrichtungscode"
 
 [ "$(docker exec "$NAME" id -u)" != 0 ] || fail "Container läuft als root"
 ok "läuft nicht als root"
+health=$(curl -sk "https://127.0.0.1:$HTTPS/api/health")
+[[ "$health" == '{"ok":true,"db":"ok","data":"ok"}' ]] || fail "Health: $health"
+ok "Health-Check mit Datenbank und Datenverzeichnis"
 
 code=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "http://127.0.0.1:$HTTP/")
 [[ "$code" == "308 https://127.0.0.1:8443/" ]] || fail "HTTP leitet nicht auf HTTPS um: $code"
@@ -78,4 +83,14 @@ for _ in $(seq 50); do
 done
 [ "$h" = healthy ] || fail "Health-Status: $h"
 ok "Docker meldet healthy"
+
+# Sauberes Beenden: docker stop schickt SIGTERM, der Container muss vor Ablauf der Frist mit Code 0 enden
+t0=$(date +%s)
+docker stop -t 15 "$NAME" >/dev/null
+dt=$(( $(date +%s) - t0 ))
+code=$(docker inspect -f '{{.State.ExitCode}}' "$NAME")
+[ "$code" = 0 ] || fail "Exit-Code nach docker stop: $code"
+[ "$dt" -lt 10 ] || fail "docker stop dauerte $dt s"
+docker logs "$NAME" 2>&1 | grep -q 'Beendet\.' || fail "kein sauberes Beenden im Log"
+ok "docker stop beendet sauber in $dt s"
 echo "Rauchtest bestanden"
