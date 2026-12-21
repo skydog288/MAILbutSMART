@@ -125,12 +125,12 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
   // ---------- Inhalt vorbereiten ----------
   const prepare = async () => {
     if (msg && mode === 'draft') {
-      editor.innerHTML = msg.html.replace(/^<div[^>]*>([\s\S]*)<\/div>$/, '$1');
+      editor.innerHTML = cleanHtml(msg.html.replace(/^<div[^>]*>([\s\S]*)<\/div>$/, '$1'));
       await inlineLocalImages(editor);
     } else if (msg) {
       editor.innerHTML = '<div><br></div><div><br></div>';
       const q = h('div', { class: 'mbs-quote' });
-      q.innerHTML = quoteHeader(msg) + (mode === 'forward' ? msg.html : `<blockquote style="margin:0;padding-left:12px;border-left:3px solid #c9d5e5">${msg.html}</blockquote>`);
+      q.innerHTML = quoteHeader(msg) + (mode === 'forward' ? cleanHtml(msg.html) : `<blockquote style="margin:0;padding-left:12px;border-left:3px solid #c9d5e5">${cleanHtml(msg.html)}</blockquote>`);
       await inlineLocalImages(q);
       editor.append(q);
     } else editor.innerHTML = '<div><br></div>';
@@ -170,7 +170,25 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
       h('span', { style: { minWidth: 0 } }, h('div', { class: 'fn' }, name), h('div', { class: 'sz' }, fmtSize(size))),
       h('button', { class: 'icon-btn', title: 'Entfernen', onclick: remove }, icon('x', 'sm')));
   }
-  const addFiles = (list) => { files.push(...list); dirty = true; renderAtts(); };
+  // Grenzen vom Admin (Einstellungen → Anhänge) schon beim Anhängen prüfen, nicht erst beim Senden
+  const limits = () => state.me.limits || { maxAttachmentMb: 25, maxAttachmentFiles: 20 };
+  const attTotal = () => files.reduce((n, f) => n + f.size, 0) + fwdAtts.filter((a) => a.keep).reduce((n, a) => n + (a.size || 0), 0);
+  const attProblem = () => {
+    const L = limits();
+    if (files.length + fwdAtts.filter((a) => a.keep).length > L.maxAttachmentFiles) return `Höchstens ${L.maxAttachmentFiles} Anhänge pro E-Mail.`;
+    if (attTotal() > L.maxAttachmentMb * 1024 * 1024) return `Die Anhänge sind zusammen größer als ${L.maxAttachmentMb} MB.`;
+    return null;
+  };
+  const addFiles = (list) => {
+    const L = limits();
+    for (const f of list) {
+      if (f.size > L.maxAttachmentMb * 1024 * 1024) { toast(`„${f.name}“ ist zu groß (${fmtSize(f.size)}, höchstens ${L.maxAttachmentMb} MB).`, 'error'); continue; }
+      files.push(f);
+      const p = attProblem();
+      if (p) { files.pop(); toast(`„${f.name}“ wurde nicht angehängt: ${p}`, 'error'); }
+    }
+    dirty = true; renderAtts();
+  };
   const fileInput = h('input', { type: 'file', multiple: true, class: 'hidden', onchange: (e) => { addFiles([...e.target.files]); e.target.value = ''; } });
 
   // ---------- Senden / Entwurf ----------
@@ -201,6 +219,8 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
     const ownEl = editor.cloneNode(true); ownEl.querySelectorAll('.mbs-quote, .sig-block').forEach((n) => n.remove());
     const own = ownEl.textContent.toLowerCase();
     if (/(anhang|anlage|angehängt|beigefügt|attached)/.test(own) && !files.length && !data.forwardAttachments.length && !await confirmBox('Im Text ist von einem Anhang die Rede, aber es ist keiner angehängt. Trotzdem senden?', { ok: 'Trotzdem senden', title: 'Anhang vergessen?' })) return;
+    const tooBig = attProblem();
+    if (tooBig) { toast(tooBig, 'error'); return; }
     sendBtn.disabled = true; sendBtn.replaceChildren(h('span', { class: 'spinner' }), 'Wird gesendet …');
     try {
       await api(`/api/accounts/${fromSel.value}/send`, { method: 'POST', form: formData(data) });

@@ -1,5 +1,5 @@
 // MAILbutSMART – Kalender (Tag / Arbeitswoche / Woche / Monat)
-import { get, post, h, icon, toast, fail, dialog, confirmBox, startOfDay, addDays, startOfWeek, sameDay, pad, localISO, localDate } from './util.js';
+import { get, post, h, icon, toast, fail, dialog, confirmBox, choiceBox, startOfDay, addDays, startOfWeek, sameDay, pad, localISO, localDate } from './util.js';
 
 const HOUR = 48; // Pixel je Stunde
 const DOW = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
@@ -254,22 +254,34 @@ export class CalendarView {
         location: f.location.value.trim(), description: f.description.value, repeat: f.repeat.value, reminder: f.reminder.value, uid: ev?.uid,
       };
       if ((allDay ? data.end < data.start : new Date(data.end) <= new Date(data.start))) { err.textContent = 'Das Ende muss nach dem Beginn liegen.'; return; }
+      let scope = 'series';
+      if (!isNew && ev.recurring) {
+        scope = await choiceBox('Dies ist ein Serientermin. Was möchtest du ändern?', [
+          { value: 'occurrence', label: 'Nur diesen Termin', primary: true }, { value: 'series', label: 'Die ganze Serie' }], { title: 'Serientermin ändern' });
+        if (!scope) return;
+        if (scope === 'occurrence' && data.calendarId !== ev.calendarId) { err.textContent = 'Nur die ganze Serie kann in einen anderen Kalender verschoben werden.'; return; }
+      }
       localStorage.setItem('mbs.lastcal', data.calendarId);
       try {
         if (isNew) await post('/api/calendar/events', data);
-        else await post('/api/calendar/events/update', { ...data, id: ev.id });
+        else await post('/api/calendar/events/update', { ...data, id: ev.id, occurrence: ev.occurrence, scope });
         d.close(); toast(isNew ? 'Termin angelegt' : 'Termin gespeichert'); this.load();
       } catch (e) { err.textContent = e.message; }
     };
     const remove = async () => {
-      if (!await confirmBox(ev.recurring ? 'Dies ist ein Serientermin. Die gesamte Serie löschen?' : `Termin „${ev.title}“ löschen?`, { ok: 'Löschen', danger: true })) return;
-      try { await post('/api/calendar/events/delete', { id: ev.id }); d.close(); toast('Termin gelöscht'); this.load(); } catch (e) { fail(e); }
+      let scope = 'series';
+      if (ev.recurring) {
+        scope = await choiceBox(`„${ev.title}“ ist ein Serientermin. Was möchtest du löschen?`, [
+          { value: 'occurrence', label: 'Nur diesen Termin', danger: true }, { value: 'series', label: 'Die ganze Serie', danger: true }], { title: 'Serientermin löschen' });
+        if (!scope) return;
+      } else if (!await confirmBox(`Termin „${ev.title}“ löschen?`, { ok: 'Löschen', danger: true })) return;
+      try { await post('/api/calendar/events/delete', { id: ev.id, occurrence: ev.occurrence, scope }); d.close(); toast(scope === 'occurrence' ? 'Termin aus der Serie gelöscht' : 'Termin gelöscht'); this.load(); } catch (e) { fail(e); }
     };
     const d = dialog({
       title: isNew ? 'Neuer Termin' : 'Termin bearbeiten',
       body: h('div', { class: 'dialog-body stack' },
         f.title,
-        ev?.recurring ? h('div', { class: 'banner' }, icon('refresh'), 'Serientermin – Änderungen gelten für die gesamte Serie.') : null,
+        ev?.recurring ? h('div', { class: 'banner' }, icon('refresh'), 'Serientermin – beim Speichern wählst du, ob nur dieser Termin oder die ganze Serie geändert wird.') : null,
         h('label', { class: 'field' }, 'Kalender', f.calendar),
         h('label', { class: 'check' }, f.allDay, 'Ganztägig'),
         h('div', { class: 'grid2' }, h('label', { class: 'field' }, 'Beginn', h('div', { class: 'row' }, f.sd, f.st)), h('label', { class: 'field' }, 'Ende', h('div', { class: 'row' }, f.ed, f.et))),

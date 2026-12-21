@@ -15,6 +15,7 @@ Zwei Designs: dunkles ITbutSMART-Navy oder helles Blau/Weiß im Outlook-Stil –
 - Mehrfachauswahl (Strg/Umschalt), Rechtsklick-Menüs, Archivieren, Junk, Drucken, .eml herunterladen
 - Verfassen mit Formatierung, Bildern, Anhängen (auch per Drag & Drop), Cc/Bcc, Adressvorschlägen,
   Wichtigkeit und Lesebestätigung; Antworten mit „AW:“ und Weiterleiten mit „WG:“ wie in Outlook
+- Maximale Größe und Anzahl der Anhänge stellt der Admin unter **Einstellungen → Anhänge** ein (gilt sofort für alle); zu große Dateien werden schon beim Anhängen abgewiesen
 - Entwürfe werden alle 90 Sekunden automatisch gesichert; Hinweis, wenn im Text ein Anhang erwähnt wird, aber keiner dabei ist
 - externe Bilder werden blockiert (Schutz vor Tracking), Mails laufen in einem abgeschotteten Rahmen
 
@@ -33,6 +34,8 @@ Zwei Designs: dunkles ITbutSMART-Navy oder helles Blau/Weiß im Outlook-Stil –
 - Ansichten Tag, Arbeitswoche, Woche und Monat; Mini-Kalender; Kalender ein- und ausblenden
 - iCloud, Nextcloud, Mailcow und jeder andere CalDAV-Server, zusätzlich ein lokaler Kalender
 - Serientermine, ganztägige Termine, Erinnerungen
+- Serientermine wie in Outlook: „Nur diesen Termin“ oder „Die ganze Serie“ ändern bzw. löschen.
+  Beim Bearbeiten bleiben Teilnehmer, Organisator, Ausnahmen und die Wiederholungsregel (z. B. Enddatum, Wochentage) erhalten
 - Einladungen (.ics) aus Mails mit einem Klick übernehmen
 
 **Benutzer & Sicherheit**
@@ -90,10 +93,36 @@ Bei der nächsten Anmeldung wird die 2FA neu eingerichtet.
 
 Alles liegt im Docker-Volume `mailbutsmart-data` (im Container unter `/data`):
 - `mailbutsmart.db`: Benutzer, Postfach-Verbindungen, Signaturen, lokaler Kalender
+- `backup/mailbutsmart-JJJJMMTT-HHMMSS.db`: automatische, geprüfte Sicherungen der Datenbank (siehe unten)
 - `secret.key`: Schlüssel für die Passwörter. **Ohne diese Datei lassen sich die gespeicherten
   Postfach-Passwörter nicht mehr entschlüsseln.** Sie gehört deshalb unbedingt mit ins Backup (BACKUPbutSMART).
 
 Die Mails selbst bleiben auf dem Mailserver (IMAP).
+
+### Datenbank richtig sichern
+
+Die Datenbank wird im laufenden Betrieb ständig geschrieben (SQLite im WAL-Modus). Eine einfache Kopie von
+`mailbutsmart.db` kann deshalb unvollständig sein. Der Container legt darum selbst einmal täglich eine konsistente,
+auf Fehler geprüfte Kopie unter `/data/backup/` an und hebt die letzten 7 auf (`BACKUP_KEEP`, `BACKUP_INTERVAL_HOURS`).
+
+**In BACKUPbutSMART den Ordner `backup/` sichern** – `mailbutsmart.db`, `mailbutsmart.db-wal` und `mailbutsmart.db-shm` am besten ausschließen.
+Eine Sicherung von Hand, z. B. vor einem Update oder als Pre-Hook direkt vor dem Backup-Lauf:
+```bash
+docker exec mailbutsmart node src/backup.js
+```
+
+### Rücksicherung
+
+1. Container stoppen: `docker stop mailbutsmart`
+2. Gewünschte Sicherung zurückkopieren (Dateiname anpassen, `ls` zeigt die vorhandenen):
+   ```bash
+   docker run --rm --user node -v mailbutsmart-data:/data --entrypoint sh mailbutsmart:latest -c \
+     'ls /data/backup && cp /data/backup/mailbutsmart-20261221-031500.db /data/mailbutsmart.db && rm -f /data/mailbutsmart.db-wal /data/mailbutsmart.db-shm'
+   ```
+3. Container starten: `docker start mailbutsmart`
+
+Wichtig: Zur Datenbank gehört der passende Schlüssel (`secret.key` bzw. `SECRET_KEY_FILE`) – ohne ihn
+müssen alle Postfach-, CalDAV- und LDAP-Passwörter neu eingegeben werden, und die 2FA muss neu eingerichtet werden.
 
 ### Schlüssel auslagern (empfohlen)
 
@@ -128,7 +157,10 @@ Neu erzeugen mit `openssl rand -hex 32`.
 | `HIBP_CHECK` | an | `0` schaltet den Abgleich mit Have I Been Pwned ab |
 | `AUTOREPLY_MAX_PER_DAY` | 50 | maximale Anzahl Abwesenheitsantworten pro Postfach und Tag |
 | `TLS_INSECURE` | – | `1` schaltet die Zertifikatsprüfung für IMAP/SMTP ab – **nur zum Testen**, erzeugt eine Warnung im Log |
-| `MAX_ATTACHMENT_MB` | 25 | maximale Anhangsgröße |
+| `MAX_ATTACHMENT_MB` | 25 | Standard für die maximale Größe der Anhänge einer Mail (dazu bis zu 10 MB für den Text mit eingebetteten Bildern). Admins können den Wert unter **Einstellungen → Anhänge** ändern, das hat Vorrang |
+| `MAX_ATTACHMENT_FILES` | 20 | Standard für die maximale Anzahl Anhänge pro Mail, ebenfalls unter **Einstellungen → Anhänge** änderbar |
+| `BACKUP_KEEP` | 7 | so viele automatische Datenbank-Sicherungen aufheben; `0` schaltet sie ab |
+| `BACKUP_INTERVAL_HOURS` | 24 | Abstand der automatischen Datenbank-Sicherungen |
 | `SESSION_DAYS` | 14 | feste Obergrenze einer Anmeldung, auch bei Aktivität |
 | `AUTOREPLY_INTERVAL` | 120 | Prüfintervall der Abwesenheitsnotiz in Sekunden |
 

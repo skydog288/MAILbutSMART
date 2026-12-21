@@ -234,6 +234,16 @@ export function confirmBox(text, { ok = 'OK', danger = false, title = 'Bitte bes
     setTimeout(() => okBtn.focus(), 30);
   });
 }
+// Auswahl zwischen mehreren Aktionen – liefert den Wert der gewählten Schaltfläche oder null (abgebrochen)
+export function choiceBox(text, choices, { title = 'Bitte auswählen' } = {}) {
+  return new Promise((resolve) => {
+    let done = false;
+    const pick = (v) => { done = true; d.close(); resolve(v); };
+    const btns = choices.map((c) => h('button', { class: `btn ${c.danger ? 'danger solid' : c.primary ? 'primary' : ''}`, onclick: () => pick(c.value) }, c.label));
+    const d = dialog({ title, body: h('div', { class: 'dialog-body' }, text), foot: [h('button', { class: 'btn', onclick: () => d.close(), style: { marginRight: 'auto' } }, 'Abbrechen'), ...btns], onClose: () => { if (!done) resolve(null); } });
+    setTimeout(() => btns[0]?.focus(), 30);
+  });
+}
 export function promptBox(title, label, value = '') {
   return new Promise((resolve) => {
     let done = false;
@@ -306,10 +316,17 @@ export async function shrinkImage(file, maxW = 600) {
 // Nur sichere Elemente aus eingefügtem/gespeichertem HTML übernehmen (Editor-Inhalt)
 export function cleanHtml(html) {
   const doc = new DOMParser().parseFromString(`<div>${html}</div>`, 'text/html');
-  doc.querySelectorAll('script,iframe,object,embed,form,input,button,meta,link,base').forEach((n) => n.remove());
+  // <style> würde im Editor für die ganze Oberfläche gelten (fremdes CSS aus Newslettern o. Ä.) → entfernen
+  doc.querySelectorAll('script,style,title,iframe,frame,frameset,object,embed,form,input,button,select,textarea,meta,link,base,svg,math').forEach((n) => n.remove());
   doc.querySelectorAll('*').forEach((n) => {
     for (const a of [...n.attributes]) {
-      if (/^on/i.test(a.name) || (/^(href|src)$/i.test(a.name) && /^\s*javascript:/i.test(a.value))) n.removeAttribute(a.name);
+      if (/^on/i.test(a.name) || (/^(href|src|action|formaction|xlink:href)$/i.test(a.name) && /^\s*(javascript|vbscript):/i.test(a.value))) n.removeAttribute(a.name);
+    }
+  });
+  // Inline-Styles dürfen nicht aus dem Editor ausbrechen (Überlagerungen mit position:fixed o. Ä.)
+  doc.querySelectorAll('[style]').forEach((n) => {
+    if (/position\s*:\s*(fixed|sticky)|expression\s*\(|behavior\s*:|-moz-binding/i.test(n.getAttribute('style'))) {
+      n.setAttribute('style', n.getAttribute('style').replace(/position\s*:\s*(fixed|sticky)/gi, 'position:static').replace(/expression\s*\(|behavior\s*:|-moz-binding/gi, ''));
     }
   });
   return doc.body.firstChild.innerHTML;
