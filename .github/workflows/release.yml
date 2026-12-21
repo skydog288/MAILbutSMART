@@ -62,7 +62,11 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
-            type=raw,value=latest
+          # latest setzt metadata-action bei Versions-Tags selbst. Beschreibung und Lizenz fest vorgeben –
+          # sonst überschreibt die Aktion sie mit den (leeren) Angaben des Repositorys.
+          labels: |
+            org.opencontainers.image.description=Webmail im ITbutSMART-Design (IMAP, SMTP, CalDAV)
+            org.opencontainers.image.licenses=ISC
 
       - uses: docker/build-push-action@v6
         with:
@@ -78,4 +82,10 @@ jobs:
       - name: GitHub-Release anlegen
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "MAILbutSMART ${GITHUB_REF_NAME}"
+        # Wurde das Release schon von Hand auf GitHub angelegt, bleibt es so, wie es ist
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::notice::Release ${GITHUB_REF_NAME} gibt es schon – wird nicht neu angelegt."
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "MAILbutSMART ${GITHUB_REF_NAME}"
+          fi
