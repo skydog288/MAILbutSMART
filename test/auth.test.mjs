@@ -135,3 +135,14 @@ test('Sicherheits-Header sind gesetzt', async () => {
   assert.equal(r.headers.get('strict-transport-security'), null);
   assert.equal(r.headers.get('x-powered-by'), null);
 });
+
+test('Ungültig kodiertes Cookie einer anderen Anwendung und falsche Datentypen führen nicht zu Serverfehlern', async () => {
+  const own = await startServer();
+  try {
+    const { admin } = await setupAdmin(own);
+    const r = await fetch(`${own.url}/api/me`, { headers: { cookie: `fremd=100%; ${admin.cookie}` } });
+    assert.equal(r.status, 200);
+    const login = await fetch(`${own.url}/api/login`, { method: 'POST', headers: { 'x-mbs': '1', 'content-type': 'application/json' }, body: '{"username":5,"password":{"a":1}}' });
+    assert.equal(login.status, 401);
+  } finally { await own.stop(); }
+});

@@ -147,3 +147,19 @@ test('Emojis überstehen den Zeilenumbruch an jeder Stelle', async () => {
   for (const title of titles) ok(await user.post('/api/calendar/events', { calendarId: 'local', title, start: '2027-01-08T10:00', end: '2027-01-08T11:00' }));
   assert.deepEqual((await events()).map((e) => e.title).sort(), [...titles].sort());
 });
+
+test('Unerfüllbare Serienregeln halten den Server nicht an und lassen sich löschen', async () => {
+  await clear();
+  ok(await addIcs('gut', ['DTSTART:20270106T100000Z', 'DTEND:20270106T110000Z', 'SUMMARY:Gut']));
+  ok(await addIcs('haenger', ['DTSTART:20270105T100000Z', 'DTEND:20270105T110000Z', 'RRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30', 'SUMMARY:Hänger']));
+  const list = await events();
+  assert.deepEqual(list.map((e) => [e.title, e.recurring]), [['Hänger', false], ['Gut', false]]);
+  const started = Date.now();
+  await events();
+  assert.ok(Date.now() - started < 1000, 'defekte Regel wird nicht jedes Mal neu durchgerechnet');
+  // wie die Oberfläche bei Einzelterminen: Bearbeiten entfernt die defekte Regel, Löschen den ganzen Termin
+  ok(await user.post('/api/calendar/events/update', { ...form(list[0], { title: 'Repariert' }), scope: 'series' }));
+  assert.deepEqual((await events()).map((e) => e.title), ['Repariert', 'Gut']);
+  ok(await user.post('/api/calendar/events/delete', { id: list[0].id, scope: 'series' }));
+  assert.deepEqual((await events()).map((e) => e.title), ['Gut']);
+});

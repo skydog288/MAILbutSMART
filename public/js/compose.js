@@ -72,6 +72,13 @@ function quoteHeader(msg) {
     <b>Von:</b> ${list(msg.from)}<br><b>Gesendet:</b> ${esc(msg.date ? longDate(msg.date) : '')}<br><b>An:</b> ${list(msg.to)}<br>${msg.cc.length ? `<b>Cc:</b> ${list(msg.cc)}<br>` : ''}<b>Betreff:</b> ${esc(msg.subject)}</div><br>`;
 }
 
+// Offene Verfassen-Fenster, z. B. um sie vor dem Abmelden zu sichern. Liefert false, wenn das bei einem nicht geklappt hat.
+const openWindows = new Set();
+export async function saveOpenDrafts() {
+  for (const c of [...openWindows]) await c.close();
+  return openWindows.size === 0;
+}
+
 export function openCompose({ mode = 'new', accountId, msg, to = [], container, folders, files: initialFiles = [], onClose }) {
   const ctl = { popped: false };
   let dirty = false, closed = false, closing = false, sending = false, draftOf = null;
@@ -87,10 +94,14 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
   let toInit = to, ccInit = [], bccInit = [], subj = '';
   const own = new Set(state.accounts.map((a) => a.email.toLowerCase()));
   if (msg && (mode === 'reply' || mode === 'replyAll')) {
-    toInit = msg.replyTo.length ? msg.replyTo : msg.from;
+    // Antwort auf eine selbst gesendete Nachricht geht wieder an deren Empfänger, nicht an mich selbst
+    const me = account()?.email.toLowerCase();
+    const others = msg.to.filter((a) => !own.has(a.address.toLowerCase()));
+    const ownSent = others.length > 0 && msg.from[0]?.address.toLowerCase() === me;
+    toInit = ownSent ? others : msg.replyTo.length ? msg.replyTo : msg.from;
     if (mode === 'replyAll') {
       const seen = new Set(toInit.map((a) => a.address.toLowerCase()));
-      ccInit = [...msg.to, ...msg.cc].filter((a) => { const k = a.address.toLowerCase(); if (own.has(k) || seen.has(k)) return false; seen.add(k); return true; });
+      ccInit = [...(ownSent ? [] : msg.to), ...msg.cc].filter((a) => { const k = a.address.toLowerCase(); if (own.has(k) || seen.has(k)) return false; seen.add(k); return true; });
     }
     toInit = toInit.filter((a) => !own.has(a.address.toLowerCase()) || toInit.length === 1);
     subj = `AW: ${(msg.subject || '').replace(PREFIX_RE, '')}`;
@@ -232,8 +243,12 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
     try {
       await saving; // läuft noch eine Entwurfs-Sicherung, erst deren neuen Entwurf kennen – sonst bliebe er übrig
       data.draftOf = draftOf;
-      await api(`/api/accounts/${fromSel.value}/send`, { method: 'POST', form: formData(data) });
-      toast('Nachricht gesendet');
+      const r = await api(`/api/accounts/${fromSel.value}/send`, { method: 'POST', form: formData(data) });
+      if (r.rejected?.length) {
+        const d = dialog({ title: 'Nicht an alle zugestellt', body: h('div', { class: 'dialog-body' }, `Der Mailserver hat ${r.rejected.length === 1 ? 'diesen Empfänger' : 'diese Empfänger'} abgelehnt: ${r.rejected.join(', ')}. Alle anderen haben die Nachricht bekommen.`),
+          foot: [h('button', { class: 'btn primary', onclick: () => d.close() }, 'OK')] });
+      } else toast('Nachricht gesendet');
+      if (r.copyFailed) toast('Die Nachricht wurde gesendet, die Kopie konnte aber nicht in „Gesendet“ abgelegt werden.', 'error');
       dirty = false; close(true);
     } catch (e) { sending = false; fail(e); sendBtn.disabled = false; sendBtn.replaceChildren(icon('send'), 'Senden'); }
   }
@@ -282,10 +297,17 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
       }
       toast('Als Entwurf gespeichert', 'info'); changed = true;
     }
-    closed = true; clearInterval(autosave); document.removeEventListener('keydown', onKey);
+    closed = true; clearInterval(autosave); openWindows.delete(ctl);
+    document.removeEventListener('keydown', onKey); window.removeEventListener('beforeunload', onUnload);
     onClose?.(changed);
   }
-  ctl.close = () => close();
+  let closeRun = null;
+  ctl.close = () => (closeRun ??= close().finally(() => { closeRun = null; }));
+  openWindows.add(ctl);
+
+  // Tab schließen oder neu laden: Der Browser fragt nach, solange etwas nicht gesichert oder noch unterwegs ist
+  const onUnload = (e) => { if (dirty || sending || closing) e.preventDefault(); };
+  window.addEventListener('beforeunload', onUnload);
 
   const onKey = (e) => {
     if (!root.isConnected || document.querySelector('.overlay')) return;
@@ -317,7 +339,7 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
       ]) }, icon('sliders'), 'Optionen'),
       h('span', { class: 'spacer' }), popBtn,
       h('button', { class: 'icon-btn', title: 'Verwerfen', onclick: discard }, icon('trash')),
-      h('button', { class: 'icon-btn', title: 'Schließen (als Entwurf sichern)', onclick: () => close() }, icon('x'))),
+      h('button', { class: 'icon-btn', title: 'Schließen (als Entwurf sichern)', onclick: () => ctl.close() }, icon('x'))),
     h('div', { class: 'compose-fields' },
       state.accounts.length > 1 ? h('div', { class: 'cf' }, h('span', { class: 'lbl' }, 'Von'), fromSel) : h('div', { class: 'hidden' }, fromSel),
       h('div', { class: 'cf' }, h('span', { class: 'lbl' }, 'An'), toF.el,

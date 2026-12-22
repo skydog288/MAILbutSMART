@@ -2,6 +2,7 @@
 import { DAVClient } from 'tsdav';
 import ICAL from 'ical.js';
 import crypto from 'node:crypto';
+import vm from 'node:vm';
 import { db, decrypt } from './db.js';
 import { checkHost, allowPrivateFor } from './netguard.js';
 
@@ -136,7 +137,48 @@ function registerTimezones(comp) {
 // Obergrenze beim Durchzählen einer Serie ab ihrem Beginn – täglich reicht das für über 130 Jahre
 const MAX_OCCURRENCES = 50_000;
 
+// ical.js sucht bei unerfüllbaren Regeln (z. B. täglich am 30. Februar) endlos nach dem nächsten Vorkommen und würde
+// damit den ganzen Server anhalten. Darum läuft das Durchzählen mit Zeitgrenze: vm bricht auch Endlosschleifen ab.
+const RULE_TIMEOUT_MS = 1500;
+const limitContext = vm.createContext({ run: null });
+const limitScript = new vm.Script('run()');
+function limited(fn) {
+  limitContext.run = fn;
+  try { return limitScript.runInContext(limitContext, { timeout: RULE_TIMEOUT_MS }); } finally { limitContext.run = null; }
+}
+const recurs = (ics) => /^(RRULE|RDATE)/im.test(ics);
+const brokenRules = new Set(); // Prüfsummen von Terminen mit defekter Regel – damit sie nur einmal Zeit kosten
+
 function expand(ics, from, to, meta) {
+  if (!recurs(ics)) return expandAll(ics, from, to, meta);
+  const key = crypto.createHash('sha1').update(ics).digest('base64');
+  if (!brokenRules.has(key)) {
+    try { return limited(() => expandAll(ics, from, to, meta)); } catch (e) {
+      console.warn(`[kalender] Serienregel nicht auswertbar, nur der erste Termin wird angezeigt: ${e.message}`);
+      if (brokenRules.size > 1000) brokenRules.clear();
+      brokenRules.add(key);
+    }
+  }
+  // Als Einzeltermin zeigen – so lässt er sich noch öffnen, berichtigen und löschen
+  try { return expandAll(ics, from, to, meta, true); } catch { return []; }
+}
+
+// Vor dem Speichern fremder Termine: Unerfüllbare oder ungültige Regeln gar nicht erst übernehmen
+function checkRules(ics) {
+  if (!recurs(ics)) return;
+  try {
+    limited(() => {
+      for (const v of new ICAL.Component(ICAL.parse(ics)).getAllSubcomponents('vevent')) {
+        const ev = new ICAL.Event(v);
+        if (!ev.isRecurring()) continue;
+        const it = ev.iterator();
+        for (let n = 0; n < 100 && it.next(); n++);
+      }
+    });
+  } catch { throw fail('Die Serienregel dieses Termins ist ungültig – er wurde nicht übernommen.', 422); }
+}
+
+function expandAll(ics, from, to, meta, single = false) {
   const out = [];
   let comp;
   try { comp = new ICAL.Component(ICAL.parse(ics)); } catch { return out; }
@@ -153,7 +195,7 @@ function expand(ics, from, to, meta) {
     const allDay = ev.startDate?.isDate || false;
     const base = {
       ...meta, uid: ev.uid, title: ev.summary || '(Ohne Titel)', location: ev.location || '', description: ev.description || '',
-      allDay, recurring: ev.isRecurring(), rrule: v.getFirstPropertyValue('rrule')?.freq || '',
+      allDay, recurring: !single && ev.isRecurring(), rrule: single ? '' : v.getFirstPropertyValue('rrule')?.freq || '',
       reminder: (() => { const a = v.getFirstSubcomponent('valarm'); const t = a?.getFirstPropertyValue('trigger'); return t ? Math.round(-t.toSeconds() / 60) : null; })(),
     };
     const push = (s, e, extra = {}) => {
@@ -166,7 +208,7 @@ function expand(ics, from, to, meta) {
       }
       out.push({ ...base, ...extra, start: allDay ? s.toString().slice(0, 10) : start.toISOString(), end: endStr });
     };
-    if (!ev.isRecurring()) { push(ev.startDate, ev.endDate); continue; }
+    if (single || !ev.isRecurring()) { push(ev.startDate, ev.endDate); continue; }
     // Vorgezogene Einzeltermine: Ihr ursprünglicher Platz in der Serie kann nach dem angezeigten Zeitraum liegen
     let last = to.getTime();
     for (const ex of own) {
@@ -358,7 +400,7 @@ function parseObject(ics) {
 }
 
 // Vorkommen einer Serie über den Wert finden, den expand() als "occurrence" geliefert hat
-function findOccurrence(event, occurrence) {
+function searchOccurrence(event, occurrence) {
   if (!occurrence) throw fail('Das Vorkommen der Serie fehlt.');
   const it = event.iterator();
   let next, n = 0;
@@ -369,6 +411,7 @@ function findOccurrence(event, occurrence) {
   }
   throw fail('Dieses Vorkommen der Serie gibt es nicht mehr – bitte neu laden.', 409);
 }
+const findOccurrence = (event, occurrence) => limited(() => searchOccurrence(event, occurrence));
 
 // Alle Zeitangaben, die sich auf Vorkommen beziehen, um sec verschieben (wenn die Serie verschoben wird)
 function shiftInstances(parsed, sec) {
@@ -608,6 +651,7 @@ export async function importIcs(userId, calId, icsText) {
 }
 
 async function importOne(userId, calId, uid, next, method) {
+  checkRules(next.toString());
   const incoming = next.getAllSubcomponents('vevent');
   const cancelled = (v) => method === 'CANCEL' || String(v.getFirstPropertyValue('status') || '').toUpperCase() === 'CANCELLED';
   const whole = incoming.find((v) => !recurId(v));

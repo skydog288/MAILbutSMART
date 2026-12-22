@@ -2,6 +2,7 @@
 import { api, get, post, h, $, icon, logo, avatar, menu, state, toast, fail, themeToggle } from './util.js';
 import { MailView } from './mail.js';
 import { CalendarView } from './calendar.js';
+import { saveOpenDrafts } from './compose.js';
 import { openSettings } from './settings.js';
 
 const root = document.getElementById('root');
@@ -113,7 +114,7 @@ async function startApp() {
     { label: 'Einstellungen', icon: 'gear', fn: () => openSettings() },
     ...(state.me.isAdmin ? [{ label: 'Benutzerverwaltung', icon: 'users', fn: () => openSettings('users') }] : []),
     '-',
-    { label: 'Abmelden', icon: 'logout', fn: async () => { await post('/api/logout'); location.reload(); } },
+    { label: 'Abmelden', icon: 'logout', fn: async () => { if (!await saveOpenDrafts()) return; await post('/api/logout'); location.reload(); } },
   ]) }, avatar(state.me.displayName || state.me.username));
   meBtn.firstChild.style.background = '';
 

@@ -47,6 +47,22 @@ async function removeDraft(account, ref) {
 
 const MAIL_STYLE = 'font-family:Inter,Segoe UI,Arial,sans-serif;font-size:14px;line-height:1.5;color:#1a1a1a';
 
+// Eingefügte Bilder und Logos stehen im Editor als data-URL. Viele Mailprogramme (z. B. Gmail, Outlook) zeigen die nicht an –
+// darum als eingebettete Bildteile mit Content-ID verschicken. SVG bleibt unverändert, das wird auch so kaum angezeigt.
+export function embedImages(mail) {
+  const cids = new Map(), attachments = [...(mail.attachments || [])];
+  const html = String(mail.html || '').replace(/(<img\b[^>]*?\ssrc=)(["'])data:(image\/(?:png|jpe?g|gif|webp));base64,([^"']+)\2/gi, (m, pre, quote, type, data) => {
+    let cid = cids.get(data);
+    if (!cid) {
+      cid = `${crypto.randomUUID()}@mailbutsmart`;
+      cids.set(data, cid);
+      attachments.push({ filename: `bild-${cids.size}.${type.split('/')[1].toLowerCase().replace('jpeg', 'jpg')}`, content: Buffer.from(data, 'base64'), contentType: type.toLowerCase(), cid, contentDisposition: 'inline' });
+    }
+    return `${pre}${quote}cid:${cid}${quote}`;
+  });
+  return { ...mail, html, attachments };
+}
+
 export async function buildMail(account, data, files = []) {
   const attachments = files.map((f) => ({ filename: f.originalname, content: f.buffer, contentType: f.mimetype }));
   // Original-Anhänge beim Weiterleiten übernehmen
@@ -71,7 +87,7 @@ export async function buildMail(account, data, files = []) {
   // Von Hand setzen: MailComposer wertet mail.priority nicht aus, das macht nur der normale Nodemailer-Versand
   if (data.priority === 'high') Object.assign(mail.headers, { 'X-Priority': '1 (Highest)', 'X-MSMail-Priority': 'High', Importance: 'High' });
   if (data.readReceipt) mail.headers['Disposition-Notification-To'] = account.email;
-  return mail;
+  return embedImages(mail);
 }
 
 // keepBcc nur für die Ablage in „Gesendet“ – die versendete Fassung darf keinen Bcc-Header enthalten
@@ -83,6 +99,7 @@ function compile(mail, keepBcc = false) {
   });
 }
 
+// Liefert { rejected, copyFailed }: abgelehnte Empfänger und ob die Kopie in „Gesendet“ fehlt
 export async function sendMail(account, data, files) {
   const mail = await buildMail(account, data, files);
   mail.messageId = `<${crypto.randomUUID()}@${account.email.split('@')[1] || 'mailbutsmart'}>`;
@@ -91,15 +108,18 @@ export async function sendMail(account, data, files) {
   const rawSent = await compile(mail, true);  // mit Bcc – nur für „Gesendete Elemente“
   await guardSmtp(account);
   const t = nodemailer.createTransport(smtpConfig(account));
+  let rejected = [], copyFailed = false;
   try {
-    await t.sendMail({ envelope: { from: account.email, to: [...fmt(data.to), ...fmt(data.cc), ...fmt(data.bcc)].map((r) => r.address || r) }, raw });
+    const info = await t.sendMail({ envelope: { from: account.email, to: [...fmt(data.to), ...fmt(data.cc), ...fmt(data.bcc)].map((r) => r.address || r) }, raw });
+    // Nur wenn alle abgelehnt werden, ist es ein Fehler – einzelne Ablehnungen stehen hier
+    rejected = (info.rejected || []).map((r) => r.address || r);
   } catch (err) { throw friendlyError(err); } finally { t.close(); }
 
   // Kopie in "Gesendete Elemente"
   try {
     const sent = await ensureSpecialFolder(account, '\\Sent', 'Sent');
     await appendMessage(account, sent, rawSent, ['\\Seen']);
-  } catch (e) { console.warn('[smtp] Ablage in Gesendet fehlgeschlagen:', e.message); }
+  } catch (e) { copyFailed = true; console.warn('[smtp] Ablage in Gesendet fehlgeschlagen:', e.message); }
 
   // Originalnachricht als beantwortet markieren
   if (data.replyOf) {
@@ -107,7 +127,9 @@ export async function sendMail(account, data, files) {
   }
   // Entwurf entfernen, falls aus Entwurf gesendet
   if (data.draftOf) await removeDraft(account, data.draftOf);
-  rememberRecipients(account.user_id, [...(data.to || []), ...(data.cc || []), ...(data.bcc || [])]);
+  const bad = new Set(rejected.map((r) => r.toLowerCase()));
+  rememberRecipients(account.user_id, [...(data.to || []), ...(data.cc || []), ...(data.bcc || [])].filter((r) => !bad.has(String(r?.address).toLowerCase())));
+  return { rejected, copyFailed };
 }
 
 export async function saveDraft(account, data, files) {

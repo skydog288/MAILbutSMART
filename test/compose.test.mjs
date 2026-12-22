@@ -19,7 +19,7 @@ const skip = !mailserver ? 'Test-Mailserver nicht erreichbar' : !CHROME ? 'Chrom
 if (skip && process.env.REQUIRE_BROWSER_TESTS === '1') throw new Error(skip);
 
 const run = Date.now().toString(36);
-const hits = [];
+const hits = [], dialogs = [];
 let srv, user, browser, page, tracker, T, A, B, C, drafts;
 
 const ok = (r) => { assert.equal(r.status, 200, r.text); return r.json; };
@@ -83,6 +83,7 @@ before(async () => {
   await ctx.addCookies([{ name, value, url: srv.url }]);
   page = await ctx.newPage();
   page.setDefaultTimeout(10000);
+  page.on('dialog', (d) => { dialogs.push(d.type()); d.accept().catch(() => {}); }); // Nachfrage beim Verlassen der Seite
 });
 after(async () => { await browser?.close(); await srv?.stop(); tracker?.close(); });
 
@@ -267,4 +268,91 @@ test('Eingebettete Bilder werden trotz Sperre angezeigt', { skip }, async () => 
   // eigene Anhänge (cid:) liegen auf derselben Adresse und müssen durch die CSP dürfen
   await frame.locator('img').nth(1).evaluate((i) => { i.src = '/favicon.svg'; });
   await until(() => frame.locator('img').nth(1).evaluate((i) => i.naturalWidth > 0), 'eigenes Bild sichtbar');
+});
+
+test('Suche und Filter heben die Auswahl auf – Löschen trifft nichts Unsichtbares', { skip }, async () => {
+  for (const subject of ['Behalten 1', 'Behalten 2', 'Treffer']) await send(A, { to: [{ address: C.email }], subject, html: '<p>x</p>' });
+  await find(C, 'INBOX', 'Treffer');
+  const row = (s) => page.locator('.msg').filter({ hasText: s });
+  const del = page.locator('.ribbon').getByRole('button', { name: 'Löschen', exact: true });
+  const select = async () => { await row('Behalten 1').click(); await row('Behalten 2').click({ modifiers: ['Control'] }); assert.equal(await del.isEnabled(), true); };
+  await openMail(C, 'INBOX', 'Behalten 1');
+  await select();
+  await page.locator('#globalSearch').fill('Treffer');
+  await row('Behalten 1').waitFor({ state: 'detached' });
+  await row('Treffer').waitFor();
+  assert.equal(await del.isDisabled(), true);
+  await page.locator('#globalSearch').fill('');
+  await row('Behalten 1').waitFor();
+  await select();
+  await page.getByRole('button', { name: 'Gekennzeichnet', exact: true }).click();
+  await row('Behalten 1').waitFor({ state: 'detached' });
+  assert.equal(await del.isDisabled(), true);
+  await page.keyboard.press('Delete');
+  await page.waitForTimeout(300);
+  const left = (await list(C, 'INBOX')).map((m) => m.subject);
+  assert.ok(left.includes('Behalten 1') && left.includes('Behalten 2'));
+});
+
+test('Antwort auf eine selbst gesendete Mail geht an deren Empfänger', { skip }, async () => {
+  await send(A, { to: [{ address: 'kunde@extern.test' }], cc: [{ address: 'chef@extern.test' }], subject: 'Angebot raus', html: '<p>x</p>' });
+  const sent = ok(await user.get(`/api/accounts/${A.id}/folders`)).find((f) => f.special === '\\Sent').path;
+  await openMail(A, sent, 'Angebot raus');
+  await page.getByTitle('Allen antworten (Strg+Umschalt+R)').click();
+  await compose().locator('.pill').nth(1).waitFor();
+  assert.deepEqual(await compose().locator('.pill').evaluateAll((p) => p.map((x) => x.title)), ['kunde@extern.test', 'chef@extern.test']);
+  await openMail(A, sent, 'Angebot raus');
+  await page.getByTitle('Antworten (Strg+R)').click();
+  await compose().locator('.pill').first().waitFor();
+  assert.deepEqual(await compose().locator('.pill').evaluateAll((p) => p.map((x) => x.title)), ['kunde@extern.test']);
+});
+
+test('Entwurf mit eingefügtem Bild übersteht Öffnen und erneutes Speichern', { skip }, async () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  await draft(A, { to: [], subject: 'Mit Bild', html: `<p>Bild: <img src="data:image/png;base64,${png}"></p>` });
+  await openMail(A, drafts, 'Mit Bild');
+  await ribbon('Bearbeiten');
+  assert.equal(await compose().locator('.editor img').getAttribute('src'), `data:image/png;base64,${png}`);
+  await saveDraft();
+  const all = (await list(A, drafts)).filter((m) => m.subject === 'Mit Bild');
+  assert.equal(all.length, 1);
+  const m = await read(A, drafts, all[0].uid);
+  assert.ok(m.html.includes(`<img src="data:image/png;base64,${png}"`));
+  assert.equal(m.attachments.length, 0);
+});
+
+test('Tab verlassen mit ungesichertem Text fragt nach, ohne Änderungen nicht', { skip }, async () => {
+  await page.goto(srv.url);
+  await page.getByRole('button', { name: 'Neue E-Mail' }).click();
+  dialogs.length = 0;
+  await page.reload();
+  assert.deepEqual(dialogs, []);
+  await page.getByRole('button', { name: 'Neue E-Mail' }).click();
+  await compose().locator('.editor').click();
+  await page.keyboard.type('Noch nicht gesichert');
+  await page.reload();
+  assert.deepEqual(dialogs, ['beforeunload']);
+});
+
+test('Abgelehnter Empfänger wird nach dem Senden angezeigt', { skip }, async () => {
+  await page.goto(srv.url);
+  await page.getByRole('button', { name: 'Neue E-Mail' }).click();
+  await compose().locator('.rcpts input').first().fill('falsch@test.local');
+  await compose().locator('input[placeholder^="Betreff"]').fill('Teilweise');
+  await page.route('**/send', (r) => r.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true,"rejected":["falsch@test.local"],"copyFailed":true}' }));
+  await compose().getByRole('button', { name: 'Senden', exact: true }).click();
+  await page.getByText('abgelehnt: falsch@test.local').waitFor();
+  await page.getByText('konnte aber nicht in „Gesendet“ abgelegt werden').waitFor();
+  await page.unroute('**/send');
+});
+
+test('Abmelden sichert offene Texte vorher als Entwurf', { skip }, async () => {
+  await page.goto(srv.url);
+  await page.getByRole('button', { name: 'Neue E-Mail' }).click();
+  await compose().locator('input[placeholder^="Betreff"]').fill('Vor dem Abmelden');
+  const saved = page.waitForResponse((r) => r.url().endsWith('/draft'));
+  await page.locator('.me-btn').click();
+  await page.getByText('Abmelden', { exact: true }).click();
+  assert.equal((await saved).status(), 200);
+  await page.getByText('Melde dich an, um fortzufahren').waitFor();
 });
