@@ -36,12 +36,20 @@ export function saveConfig(input) {
   const old = getConfig();
   const next = { ...old };
   for (const k of Object.keys(LDAP_DEFAULTS)) if (input[k] !== undefined) next[k] = typeof LDAP_DEFAULTS[k] === 'boolean' ? !!input[k] : String(input[k]).trim();
+  checkBindPassword(old, next, input);
   if (input.bindPassword) next.bindPasswordEnc = encrypt(input.bindPassword);
   if (next.enabled && (!next.url || !next.baseDn)) throw Object.assign(new Error('Server-Adresse und Basis-DN sind Pflicht.'), { status: 400 });
   if (next.userFilter && !next.userFilter.includes('{{username}}')) throw Object.assign(new Error('Der Benutzerfilter muss {{username}} enthalten.'), { status: 400 });
   db.prepare("INSERT INTO config (key, value) VALUES ('ldap', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(next));
   if (next.enabled && next.rejectUnauthorized === false) console.warn('[sicherheit] LDAP: Zertifikatsprüfung ist ausgeschaltet – Verbindung zum Domänencontroller ist nicht gegen Abhören geschützt.');
   return next;
+}
+
+// Wie bei den Postfächern: Das gespeicherte Dienstkonto-Passwort geht nur an den Server, für den es eingegeben wurde
+function checkBindPassword(old, next, input) {
+  if (old.bindPasswordEnc && !input.bindPassword && (next.url !== old.url || (old.startTls && !next.startTls) || (old.rejectUnauthorized && !next.rejectUnauthorized))) {
+    throw Object.assign(new Error('Server oder Verschlüsselung haben sich geändert – bitte das Passwort des Dienstkontos neu eingeben.'), { status: 400 });
+  }
 }
 
 // ---------- Verbindung ----------
@@ -150,7 +158,9 @@ export async function recheck(username) {
 
 // Verbindung im Admin-Bereich testen (optional mit Beispiel-Benutzer)
 export async function test(input = {}, testUser = '') {
-  const c = { ...getConfig(), ...input };
+  const old = getConfig();
+  const c = { ...old, ...input, bindPasswordEnc: old.bindPasswordEnc };
+  checkBindPassword(old, c, input);
   if (input.bindPassword) c.bindPasswordEnc = encrypt(input.bindPassword);
   const client = await connect(c).catch((e) => { throw friendly(e, 'service'); });
   try {

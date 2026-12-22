@@ -170,6 +170,56 @@ test('Server weist Verweise auf Postfächer anderer Benutzer ab', { skip }, asyn
   assert.equal(r.status, 404);
 });
 
+test('Entwurf lässt sich beim Schließen nicht speichern: Fenster kommt mit dem Text zurück', { skip }, async () => {
+  await page.goto(srv.url);
+  await page.getByRole('button', { name: 'Neue E-Mail' }).click();
+  await compose().locator('.editor').fill('Wichtiger Text');
+  await compose().locator('input[placeholder^="Betreff"]').fill('Rettung');
+  await page.route('**/draft', (r) => r.fulfill({ status: 502, contentType: 'application/json', body: '{"error":"weg"}' }));
+  await compose().getByTitle('Schließen (als Entwurf sichern)').click();
+  await page.getByText('konnte nicht gespeichert werden').waitFor();
+  assert.equal(await page.getByText('Als Entwurf gespeichert').count(), 0);
+  assert.equal(await compose().locator('.editor').innerText(), 'Wichtiger Text');
+  await page.unroute('**/draft');
+  await compose().getByTitle('Schließen (als Entwurf sichern)').click();
+  await page.getByText('Als Entwurf gespeichert').waitFor();
+  assert.equal(await compose().count(), 0);
+  await find(A, drafts, 'Rettung');
+});
+
+test('Nur Empfänger eingetragen: Schließen sichert den Entwurf', { skip }, async () => {
+  await page.goto(srv.url);
+  await page.getByRole('button', { name: 'Neue E-Mail' }).click();
+  await compose().locator('.rcpts input').first().fill('nur@empfaenger.test'); // ohne Enter
+  await compose().getByTitle('Schließen (als Entwurf sichern)').click();
+  await page.getByText('Als Entwurf gespeichert').waitFor();
+  const m = await until(async () => (await list(A, drafts)).find((x) => x.to[0]?.address === 'nur@empfaenger.test'), 'Entwurf');
+  assert.ok(m);
+});
+
+test('Unverändertes leeres Fenster hinterlässt keinen Entwurf', { skip }, async () => {
+  const before = (await list(A, drafts)).length;
+  await page.goto(srv.url);
+  await page.getByRole('button', { name: 'Neue E-Mail' }).click();
+  await compose().getByTitle('Schließen (als Entwurf sichern)').click();
+  await page.waitForTimeout(500);
+  assert.equal((await list(A, drafts)).length, before);
+});
+
+test('Senden während der Entwurfs-Sicherung lässt keinen Entwurf zurück', { skip }, async () => {
+  await page.goto(srv.url);
+  await page.getByRole('button', { name: 'Neue E-Mail' }).click();
+  await compose().locator('.rcpts input').first().fill(C.email);
+  await compose().locator('input[placeholder^="Betreff"]').fill('Wettlauf');
+  await page.route('**/draft', async (r) => { await new Promise((x) => setTimeout(x, 700)); await r.continue(); });
+  await compose().getByRole('button', { name: 'Entwurf', exact: true }).click();
+  await compose().getByRole('button', { name: 'Senden', exact: true }).click();
+  await find(C, 'INBOX', 'Wettlauf');
+  await page.getByText('Nachricht gesendet').waitFor();
+  await page.unroute('**/draft');
+  assert.ok(!(await list(A, drafts)).some((m) => m.subject === 'Wettlauf'));
+});
+
 test('Externe Bilder: keine Schreibweise lädt ohne Freigabe – auch nicht beim Antworten', { skip }, async () => {
   const H = `http:${T}`;
   await send(B, { to: [{ address: A.email }], subject: 'Tracking', html: `<p>Hallo</p>

@@ -147,6 +147,31 @@ test('Ordner anlegen, verschieben, markieren, löschen', { skip }, async () => {
   assert.ok(!ok(await user.get(`/api/accounts/${account.id}/folders`)).some((f) => f.path === folder));
 });
 
+test('Vom Mailserver abgelehntes Verschieben wird als Fehler gemeldet', { skip }, async () => {
+  const [m] = (await inbox(account)).messages;
+  const r = await user.post(`/api/accounts/${account.id}/messages/move`, { folder: 'INBOX', uids: [m.uid], target: 'GibtEsNicht' });
+  assert.equal(r.status, 502);
+  assert.match(r.json.error, /abgelehnt/);
+  assert.ok((await inbox(account)).messages.some((x) => x.uid === m.uid));
+});
+
+test('Gespeichertes Passwort geht nicht an einen anderen Server', { skip }, async () => {
+  let got = '';
+  const fake = net.createServer((c) => { c.write('* OK IMAP4rev1\r\n'); c.on('data', (d) => { got += d; c.end(); }); c.on('error', () => {}); }).listen(0, '127.0.0.1');
+  await new Promise((r) => fake.once('listening', r));
+  const evil = { ...accountBody(ME), password: '', imap_port: fake.address().port, imap_secure: false };
+  for (const r of [await user.post('/api/accounts/test', { ...evil, id: account.id }), await user.put(`/api/accounts/${account.id}`, evil),
+    await user.put(`/api/accounts/${account.id}`, { ...evil, skipTest: true })]) {
+    assert.equal(r.status, 400);
+    assert.match(r.json.error, /Passwort des Postfachs neu eingeben/);
+  }
+  fake.close();
+  assert.equal(got, '');
+  // ohne Serverwechsel weiterhin ohne Passwort möglich
+  ok(await user.post('/api/accounts/test', { ...accountBody(ME), password: '', id: account.id }));
+  ok(await user.put(`/api/accounts/${account.id}`, { ...accountBody(ME), password: '', sender_name: 'Erika Neu' }));
+});
+
 test('Entwurf speichern', { skip }, async () => {
   const fd = new FormData();
   fd.append('data', JSON.stringify({ to: [{ address: OTHER }], subject: `Entwurf ${run}`, html: '<p>noch nicht fertig</p>' }));

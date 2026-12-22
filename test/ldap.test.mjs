@@ -77,3 +77,14 @@ test('Verbindungstest des Admins', async () => {
   const r = await admin.post('/api/admin/ldap/test', { ...CONFIG, testUser: 'emuster' });
   assert.equal(r.status, 200, r.text);
 });
+
+test('Gespeichertes Dienstkonto-Passwort geht nicht an einen anderen Server', async () => {
+  const other = { ...CONFIG, bindPassword: '', url: 'ldap://127.0.0.1:1390' };
+  for (const r of [await admin.post('/api/admin/ldap/test', other), await admin.put('/api/admin/ldap', other)]) {
+    assert.equal(r.status, 400, r.text);
+    assert.match(r.json.error, /Dienstkontos neu eingeben/);
+  }
+  // unveränderter Server: weiterhin ohne erneute Eingabe
+  const same = await admin.post('/api/admin/ldap/test', { ...CONFIG, bindPassword: '' });
+  assert.equal(same.status, 200, same.text);
+});

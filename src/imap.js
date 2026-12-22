@@ -52,7 +52,10 @@ export async function getClient(account) {
 export function dropClient(accountId) {
   const e = pool.get(accountId);
   if (e) { pool.delete(accountId); e.client.logout().catch(() => {}); }
-  stopWatcher(accountId);
+  // Überwachung nicht beenden, sondern neu verbinden: Sie wird von allen offenen Browser-Tabs geteilt.
+  // Mit den neuen Zugangsdaten geht es weiter; gibt es das Konto nicht mehr, endet sie von selbst.
+  const w = watchers.get(accountId);
+  if (w) { w.restart = true; w.client?.logout().catch(() => {}); }
 }
 
 // Unbenutzte Verbindungen nach 10 Minuten schließen
@@ -74,6 +77,11 @@ async function withMailbox(account, folder, fn, readOnly = false) {
   const client = await getClient(account);
   const lock = await client.getMailboxLock(folder, { readOnly });
   try { return await fn(client); } finally { lock.release(); }
+}
+
+// ImapFlow wirft bei abgelehnten Befehlen keinen Fehler, sondern liefert false – sonst sähe ein Fehlschlag wie Erfolg aus
+async function must(promise, what) {
+  if (!(await promise)) throw Object.assign(new Error(`Der Mailserver hat das abgelehnt: ${what}.`), { status: 502 });
 }
 
 // ---------- Verbindungstest ----------
@@ -158,7 +166,7 @@ export async function deleteFolder(account, path) {
 }
 export async function emptyFolder(account, path) {
   // Leerer Ordner: nichts zu tun – manche Server lehnen „1:*“ ohne Nachrichten als ungültigen Bereich ab
-  await withMailbox(account, path, (c) => (c.mailbox?.exists ? c.messageDelete('1:*') : null));
+  await withMailbox(account, path, (c) => (c.mailbox?.exists ? must(c.messageDelete('1:*'), 'Ordner leeren') : null));
 }
 
 // ---------- Nachrichtenliste ----------
@@ -351,24 +359,24 @@ export async function setFlags(account, folder, uids, { seen, flagged, answered 
     if (seen !== undefined) (seen ? add : del).push('\\Seen');
     if (flagged !== undefined) (flagged ? add : del).push('\\Flagged');
     if (answered !== undefined) (answered ? add : del).push('\\Answered');
-    if (add.length) await c.messageFlagsAdd(range, add, { uid: true });
-    if (del.length) await c.messageFlagsRemove(range, del, { uid: true });
+    if (add.length) await must(c.messageFlagsAdd(range, add, { uid: true }), 'Markierung setzen');
+    if (del.length) await must(c.messageFlagsRemove(range, del, { uid: true }), 'Markierung entfernen');
   });
 }
 
 export async function markAllSeen(account, folder) {
-  await withMailbox(account, folder, (c) => (c.mailbox?.exists ? c.messageFlagsAdd('1:*', ['\\Seen']) : null));
+  await withMailbox(account, folder, (c) => (c.mailbox?.exists ? must(c.messageFlagsAdd('1:*', ['\\Seen']), 'als gelesen markieren') : null));
 }
 
 export async function moveMessages(account, folder, uids, target) {
   if (folder === target) return;
-  await withMailbox(account, folder, (c) => c.messageMove(uids.join(','), target, { uid: true }));
+  await withMailbox(account, folder, (c) => must(c.messageMove(uids.join(','), target, { uid: true }), 'Nachrichten verschieben'));
 }
 
 export async function deleteMessages(account, folder, uids, { permanent = false } = {}) {
   const trash = permanent ? null : await ensureSpecialFolder(account, '\\Trash', 'Trash');
   if (!permanent && trash && trash !== folder) return moveMessages(account, folder, uids, trash);
-  await withMailbox(account, folder, (c) => c.messageDelete(uids.join(','), { uid: true }));
+  await withMailbox(account, folder, (c) => must(c.messageDelete(uids.join(','), { uid: true }), 'Nachrichten löschen'));
 }
 
 export async function appendMessage(account, folder, raw, flags = []) {
@@ -377,45 +385,57 @@ export async function appendMessage(account, folder, raw, flags = []) {
 }
 
 // ---------- Push: Postfach-Überwachung per IDLE ----------
-const watchers = new Map(); // accountId -> { client, refs }
+const watchers = new Map(); // accountId -> { client, refs, stopped, restart }
 
+// Liefert eine Funktion, die genau diese Anmeldung wieder freigibt. Die Überwachung endet mit der letzten.
 export function startWatcher(account) {
   let w = watchers.get(account.id);
-  if (w) { w.refs++; return; }
-  w = { refs: 1, stopped: false, client: null };
-  watchers.set(account.id, w);
-  const run = async () => {
-    while (!w.stopped) {
-      try { await guardImap(account); } catch (e) {
-        console.warn(`[imap] Überwachung für ${account.email} beendet: ${e.message}`);
-        stopWatcher(account.id); return;
-      }
-      const client = new ImapFlow(imapConfig(account));
-      w.client = client;
-      client.on('error', () => {});
-      try {
-        await client.connect();
-        await client.mailboxOpen('INBOX');
-        client.on('exists', (d) => events.emit('mail', { accountId: account.id, folder: 'INBOX', type: 'exists', count: d.count, prev: d.prevCount }));
-        client.on('flags', () => events.emit('mail', { accountId: account.id, folder: 'INBOX', type: 'flags' }));
-        client.on('expunge', () => events.emit('mail', { accountId: account.id, folder: 'INBOX', type: 'expunge' }));
-        await new Promise((resolve) => client.on('close', resolve));
-      } catch { /* erneut versuchen */ }
-      if (!w.stopped) await new Promise((r) => setTimeout(r, 15000));
-    }
+  if (!w) {
+    w = { refs: 0, stopped: false, restart: false, client: null };
+    watchers.set(account.id, w);
+    watch(account.id, w);
+  }
+  w.refs++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (--w.refs <= 0) stopWatcher(account.id, w);
   };
-  run();
 }
 
-export function releaseWatcher(accountId) {
-  const w = watchers.get(accountId);
-  if (!w) return;
-  if (--w.refs <= 0) stopWatcher(accountId);
+async function watch(accountId, w) {
+  while (!w.stopped) {
+    w.restart = false;
+    const account = db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId); // immer mit aktuellen Zugangsdaten
+    if (!account) { stopWatcher(accountId, w); return; }
+    try { await guardImap(account); } catch (e) {
+      console.warn(`[imap] Überwachung für ${account.email} beendet: ${e.message}`);
+      stopWatcher(accountId, w); return;
+    }
+    if (w.stopped) return;
+    const client = new ImapFlow(imapConfig(account));
+    w.client = client;
+    client.on('error', () => {});
+    try {
+      const closed = new Promise((resolve) => client.on('close', resolve));
+      await client.connect();
+      await client.mailboxOpen('INBOX');
+      client.on('exists', (d) => events.emit('mail', { accountId, folder: 'INBOX', type: 'exists', count: d.count, prev: d.prevCount }));
+      client.on('flags', () => events.emit('mail', { accountId, folder: 'INBOX', type: 'flags' }));
+      client.on('expunge', () => events.emit('mail', { accountId, folder: 'INBOX', type: 'expunge' }));
+      if (w.stopped || w.restart) client.logout().catch(() => {}); // währenddessen geändert oder beendet
+      await closed;
+    } catch { client.close(); /* erneut versuchen */ }
+    // nach einem Abbruch 15 Sekunden warten, nach geänderten Zugangsdaten gleich weiter
+    for (let i = 0; i < 30 && !w.stopped && !w.restart; i++) await new Promise((r) => setTimeout(r, 500));
+    if (w.restart && !w.stopped) await new Promise((r) => setTimeout(r, 200));
+  }
 }
-function stopWatcher(accountId) {
-  const w = watchers.get(accountId);
-  if (!w) return;
-  w.stopped = true; watchers.delete(accountId);
+
+function stopWatcher(accountId, w) {
+  w.stopped = true;
+  if (watchers.get(accountId) === w) watchers.delete(accountId);
   w.client?.logout().catch(() => {});
 }
 

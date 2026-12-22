@@ -18,7 +18,7 @@ const events = async () => {
   return r.json.sort((a, b) => String(a.start).localeCompare(String(b.start)));
 };
 const ok = (r) => assert.equal(r.status, 200, r.text);
-const clear = async () => { for (const e of await events()) ok(await user.post('/api/calendar/events/delete', { id: e.id, scope: 'series' })); };
+const clear = async () => { for (const id of new Set((await events()).map((e) => e.id))) ok(await user.post('/api/calendar/events/delete', { id, scope: 'series' })); };
 
 // Wöchentlich dienstags 10–11 Uhr (Winterzeit = 09:00 UTC), im Januar 2027 vier Termine
 const SERIES = { calendarId: 'local', title: 'Jour fixe', start: '2027-01-05T10:00', end: '2027-01-05T11:00', repeat: 'weekly', location: 'Raum 1', reminder: '15' };
@@ -119,4 +119,31 @@ test('Andere Benutzer können fremde Termine weder ändern noch löschen', async
 test('Ungültiger Zeitraum wird abgelehnt', async () => {
   const r = await user.get('/api/calendar/events?from=2027-01-01&to=2028-01-01');
   assert.equal(r.status, 400);
+});
+
+// Rohes iCal in den lokalen Kalender legen
+const addIcs = (uid, ...vevents) => user.post('/api/calendar/events', { calendarId: 'local', uid,
+  ics: ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:test', ...vevents.flatMap((v) => ['BEGIN:VEVENT', `UID:${uid}`, 'DTSTAMP:20260101T000000Z', ...v, 'END:VEVENT']), 'END:VCALENDAR', ''].join('\r\n') });
+const between = async (from, to) => { const r = await user.get(`/api/calendar/events?from=${from}&to=${to}`); ok(r); return r.json.map((e) => e.start).sort(); };
+
+test('Tägliche Serie ist auch nach Jahren noch sichtbar', async () => {
+  await clear();
+  ok(await addIcs('lang', ['DTSTART:20150101T080000Z', 'DTEND:20150101T083000Z', 'RRULE:FREQ=DAILY', 'SUMMARY:Daily']));
+  assert.equal((await between('2027-01-04T00:00:00Z', '2027-01-10T23:59:59Z')).length, 7);
+  await clear();
+});
+
+test('Vorgezogener Einzeltermin erscheint, abgesagter nicht', async () => {
+  const at = (d) => [`DTSTART:${d}T100000Z`, `DTEND:${d}T110000Z`, 'SUMMARY:Jour fixe'];
+  ok(await addIcs('vor', [...at('20270104'), 'RRULE:FREQ=WEEKLY'],
+    ['RECURRENCE-ID:20270118T100000Z', ...at('20270114')], ['RECURRENCE-ID:20270125T100000Z', 'STATUS:CANCELLED', ...at('20270125')]));
+  assert.deepEqual(await between('2027-01-11T00:00:00Z', '2027-01-17T23:59:59Z'), ['2027-01-11T10:00:00.000Z', '2027-01-14T10:00:00.000Z']);
+  assert.deepEqual(await between('2027-01-18T00:00:00Z', '2027-02-01T23:59:59Z'), ['2027-02-01T10:00:00.000Z']);
+  await clear();
+});
+
+test('Emojis überstehen den Zeilenumbruch an jeder Stelle', async () => {
+  const titles = Array.from({ length: 80 }, (_, n) => `${'ä'.repeat(n % 5)}${'x'.repeat(n)}🎉👩‍💻 Ende`);
+  for (const title of titles) ok(await user.post('/api/calendar/events', { calendarId: 'local', title, start: '2027-01-08T10:00', end: '2027-01-08T11:00' }));
+  assert.deepEqual((await events()).map((e) => e.title).sort(), [...titles].sort());
 });
