@@ -1,5 +1,5 @@
 // MAILbutSMART – E-Mail-Ansicht (Ordner, Liste, Lesebereich)
-import { get, post, put, del, q, h, $, $$, icon, avatar, menu, state, toast, fail, listDate, longDate, groupLabel, fmtSize, confirmBox, promptBox, esc, dialog } from './util.js';
+import { api, get, post, put, del, q, h, $, $$, icon, avatar, menu, state, toast, fail, listDate, longDate, groupLabel, fmtSize, confirmBox, promptBox, esc, dialog } from './util.js';
 import { openCompose } from './compose.js';
 
 const FOLDER_ICON = { '\\Inbox': 'inbox', '\\Sent': 'send', '\\Drafts': 'draft', '\\Trash': 'trash', '\\Junk': 'junk', '\\Archive': 'archive' };
@@ -10,6 +10,12 @@ const mailCsp = (msg) => (msg.imagesShown ? '' : `<meta http-equiv="Content-Secu
 
 const PAGE = 50; // Seitengröße des Servers (listMessages)
 
+// UIDs gelten nur innerhalb eines Ordners. In der Suche über alle Ordner stehen Nachrichten aus mehreren Ordnern
+// nebeneinander – Auswahl und Aktionen arbeiten darum immer mit dem Schlüssel „UID@Ordner“.
+const keyOf = (folder, uid) => `${uid}@${folder}`;
+const parseKey = (key) => { const i = key.indexOf('@'); return { uid: Number(key.slice(0, i)), folder: key.slice(i + 1) }; };
+const plural = (n) => (n === 1 ? 'Nachricht' : `${n} Nachrichten`);
+
 export class MailView {
   constructor() {
     this.folders = {};      // accountId -> Ordnerliste
@@ -18,6 +24,7 @@ export class MailView {
     this.messages = []; this.total = 0; this.loading = false;
     this.selected = new Set(); this.anchor = null; this.current = null;
     this.query = ''; this.filter = '';
+    this.everywhere = false; this.failed = []; // Suche über alle Ordner, dabei nicht durchsuchbare Ordner
     this.compose = null;
     this.build();
     document.addEventListener('keydown', (e) => this.onKey(e));
@@ -33,13 +40,18 @@ export class MailView {
     });
     this.filterChips = [['', 'Alle'], ['unseen', 'Ungelesen'], ['flagged', 'Gekennzeichnet'], ['attachment', 'Mit Anhang']].map(([k, l]) =>
       h('button', { class: `chip ${k === '' ? 'active' : ''}`, onclick: () => this.setFilter(k) }, l));
+    this.scopeChips = [[false, 'Dieser Ordner'], [true, 'Alle Ordner']].map(([all, l]) =>
+      h('button', { class: 'chip', onclick: () => this.setScope(all) }, l));
+    this.scopeEl = h('div', { class: 'filters scope', role: 'group', 'aria-label': 'Suchbereich' }, h('span', {}, 'Suchen in'), this.scopeChips);
+    this.scopeEl.hidden = true;
+    this.moreBtn = h('button', { class: 'icon-btn', title: 'Weitere Aktionen', onclick: (e) => this.folderMenu(e, this.accountId, this.folder) }, icon('more'));
     this.listPane = h('div', { class: 'list-pane' },
       h('div', { class: 'list-head' },
         h('button', { class: 'icon-btn back-btn', title: 'Ordner', onclick: () => this.el.classList.add('show-nav') }, icon('menu')),
         this.listTitle,
         h('button', { class: 'icon-btn', title: 'Aktualisieren', onclick: () => this.refresh() }, icon('refresh')),
-        h('button', { class: 'icon-btn', title: 'Weitere Aktionen', onclick: (e) => this.folderMenu(e, this.accountId, this.folder) }, icon('more'))),
-      h('div', { class: 'filters' }, this.filterChips), this.msgsEl);
+        this.moreBtn),
+      this.scopeEl, h('div', { class: 'filters' }, this.filterChips), this.msgsEl);
     this.ribbon = h('div', { class: 'ribbon' });
     this.reader = h('div', { class: 'reader-empty' }, this.emptyReader());
     this.readPane = h('div', { class: 'read-pane' }, this.ribbon, this.reader);
@@ -63,6 +75,10 @@ export class MailView {
   get account() { return state.accounts.find((a) => a.id === this.accountId); }
   folderList(accId = this.accountId) { return this.folders[accId] || []; }
   folderBy(special, accId = this.accountId) { return this.folderList(accId).find((f) => f.special === special); }
+
+  folderOf(path) { return this.folderList().find((f) => f.path === path); }
+  special(path) { return this.folderOf(path)?.special; }
+  get wide() { return this.everywhere && !!this.query; } // Liste zeigt gerade Treffer aus allen Ordnern
 
   // ---------- Navigation ----------
   async reloadNav() {
@@ -95,17 +111,17 @@ export class MailView {
       const depthOf = (f) => { let d = 0, p = f.parent; while (p) { if (!(ns && p.toUpperCase() === 'INBOX')) d++; const par = list.find((x) => x.path === p); p = par?.parent; } return d; };
       for (const f of list) {
         if (f.special === '\\Inbox') totalUnread += f.unseen;
-        const active = a.id === this.accountId && f.path === this.folder;
+        const active = a.id === this.accountId && f.path === this.folder && !this.wide;
         const showCount = f.special === '\\Drafts' ? f.total : f.special === '\\Trash' || f.special === '\\Sent' ? 0 : f.unseen;
         const el = h('div', {
           class: `folder ${active ? 'active' : ''}`, title: f.path, style: { paddingLeft: `${10 + depthOf(f) * 16}px`, opacity: f.noselect ? 0.6 : 1 },
-          onclick: () => { if (!f.noselect) { this.openFolder(a.id, f.path); this.el.classList.remove('show-nav'); } },
+          onclick: () => { if (!f.noselect) { this.everywhere = false; this.openFolder(a.id, f.path); this.el.classList.remove('show-nav'); } },
           oncontextmenu: (e) => { e.preventDefault(); this.folderMenu(e, a.id, f.path); },
         }, icon(FOLDER_ICON[f.special] || 'folder', 'sm'), h('span', { class: 'name' }, f.label), showCount ? h('span', { class: 'count', style: f.special === '\\Drafts' ? { color: 'var(--muted)' } : null }, showCount) : null);
         // Nachrichten per Drag & Drop in Ordner verschieben
         el.addEventListener('dragover', (e) => { if (this.dragging && this.dragging.accountId === a.id && !f.noselect) { e.preventDefault(); el.classList.add('drop'); } });
         el.addEventListener('dragleave', () => el.classList.remove('drop'));
-        el.addEventListener('drop', (e) => { e.preventDefault(); el.classList.remove('drop'); if (this.dragging) this.moveTo(f.path, this.dragging.uids); });
+        el.addEventListener('drop', (e) => { e.preventDefault(); el.classList.remove('drop'); if (this.dragging) this.moveTo(f.path, this.dragging.keys); });
         out.push(el);
       }
     }
@@ -133,7 +149,8 @@ export class MailView {
       items.push({ label: 'Umbenennen', icon: 'draft', fn: async () => {
         const name = await promptBox('Ordner umbenennen', 'Neuer Name', f.name);
         if (!name || name === f.name) return;
-        try { const r = await put(`/api/accounts/${accId}/folders`, { path, name }); if (this.folder === path) this.folder = r.path; await this.loadFolders(accId); this.renderNav(); } catch (err) { fail(err); }
+        try { const r = await put(`/api/accounts/${accId}/folders`, { path, name }); const shown = this.folder === path || this.wide; if (this.folder === path) this.folder = r.path; await this.loadFolders(accId); this.renderNav();
+          if (shown && accId === this.accountId) { this.clearSelection(); this.loadList(true); } } catch (err) { fail(err); }
       } });
     }
     if (f.special === '\\Trash' || f.special === '\\Junk') items.push('-', { label: 'Ordner leeren', icon: 'trash', danger: true, fn: async () => {
@@ -161,10 +178,16 @@ export class MailView {
   openFolder(accId, path) {
     this.accountId = accId; this.folder = path;
     this.selected.clear(); this.current = null; this.closeReader();
-    const f = this.folderList().find((x) => x.path === path);
-    this.listTitle.textContent = this.query ? `Suche: „${this.query}“` : (f?.label || path);
+    this.renderHead();
     this.renderNav();
     this.loadList(true);
+  }
+
+  renderHead() {
+    this.listTitle.textContent = this.query ? `Suche: „${this.query}“` : (this.folderOf(this.folder)?.label || this.folder);
+    this.scopeEl.hidden = !this.query;
+    this.scopeChips.forEach((c, i) => { c.classList.toggle('active', this.everywhere === !!i); c.setAttribute('aria-pressed', this.everywhere === !!i); });
+    this.moreBtn.hidden = this.wide; // die Ordner-Aktionen beträfen sonst einen Ordner, der gar nicht zu sehen ist
   }
 
   // Vor Suche und Filter: Sonst blieben Nachrichten ausgewählt, die danach nicht mehr zu sehen sind – und „Löschen“ träfe sie
@@ -177,27 +200,42 @@ export class MailView {
   }
 
   search(qs) {
+    if (qs === this.query) return;
+    if (!this.query) this.everywhere = localStorage.getItem('mbs.searchAll') === '1'; // neue Suche: zuletzt gewählter Bereich
     this.query = qs; this.clearSelection();
-    const f = this.folderList().find((x) => x.path === this.folder);
-    this.listTitle.textContent = qs ? `Suche: „${qs}“` : (f?.label || this.folder);
+    this.renderHead(); this.renderNav();
+    this.loadList(true);
+  }
+
+  setScope(all) {
+    localStorage.setItem('mbs.searchAll', all ? '1' : '0');
+    if (all === this.everywhere) return;
+    this.everywhere = all; this.clearSelection();
+    this.renderHead(); this.renderNav();
     this.loadList(true);
   }
 
   async loadList(reset, { keep = false } = {}) {
     if (!this.accountId) return;
     const token = (this.listToken = Symbol());
+    this.listAbort?.abort(); // die vorige Abfrage interessiert nicht mehr
+    const abort = (this.listAbort = new AbortController());
+    const { wide, folder } = this;
     this.moreError = false;
-    if (reset && !keep) { this.messages = []; this.msgsEl.replaceChildren(h('div', { class: 'loading-row' }, h('span', { class: 'spinner' }))); }
+    if (reset && !keep) { this.messages = []; this.msgsEl.replaceChildren(h('div', { class: 'loading-row' }, h('span', { class: 'spinner' }), wide ? h('span', { class: 'muted' }, 'Alle Ordner werden durchsucht …') : null)); }
     this.loading = true;
     try {
       // Nachladen setzt dort an, wo die Liste aufhört. Seitengrenzen verschieben sich, wenn Mails dazukommen oder
       // gelöscht werden – darum nach UID abgleichen und weitergehen, bis etwas Neues dabei ist.
-      const known = new Set(reset ? [] : this.messages.map((m) => m.uid));
-      let msgs = [], total = 0, end = false;
+      const known = new Set(reset ? [] : this.messages.map((m) => m.key));
+      let msgs = [], total = 0, end = false, failed = [];
       const load = async (p) => {
-        const r = await get(`/api/accounts/${this.accountId}/messages?${q({ folder: this.folder, page: p, search: this.query, filter: this.filter })}`);
-        for (const m of r.messages) if (!known.has(m.uid)) { known.add(m.uid); msgs.push(m); }
-        total = r.total; end = !r.messages.length;
+        const r = await api(`/api/accounts/${this.accountId}/messages?${q({ ...(wide ? { all: 1, more: reset ? '' : 1 } : { folder }), page: p, search: this.query, filter: this.filter })}`, { signal: abort.signal });
+        for (const m of r.messages) {
+          m.folder ??= folder; m.key = keyOf(m.folder, m.uid);
+          if (!known.has(m.key)) { known.add(m.key); msgs.push(m); }
+        }
+        failed = r.failed || []; total = r.total; end = !r.messages.length;
       };
       if (reset) {
         const pages = keep ? Math.max(1, Math.ceil(this.messages.length / PAGE)) : 1;
@@ -207,6 +245,8 @@ export class MailView {
       }
       if (token !== this.listToken) return;
       this.messages = reset ? msgs : this.messages.concat(msgs);
+      if (wide) this.messages.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+      this.failed = failed;
       this.total = end ? this.messages.length : total;
       this.renderList();
     } catch (e) {
@@ -232,39 +272,44 @@ export class MailView {
 
   renderList() {
     // Nur auswählbar, was auch in der Liste steht (z. B. nach dem Auffrischen verschwundene Nachrichten)
-    const shown = new Set(this.messages.map((m) => m.uid));
-    for (const uid of this.selected) if (!shown.has(uid)) this.selected.delete(uid);
+    const shown = new Set(this.messages.map((m) => m.key));
+    for (const key of this.selected) if (!shown.has(key)) this.selected.delete(key);
+    const { wide } = this;
+    const note = wide && this.failed.length ? h('div', { class: 'list-note small' }, icon('alert', 'sm'),
+      `Nicht durchsucht werden konnte: ${this.failed.map((p) => this.folderOf(p)?.label || p).join(', ')}`) : null;
     if (!this.messages.length) {
       const s = icon(this.query ? 'search' : 'inbox');
-      this.msgsEl.replaceChildren(h('div', { class: 'list-empty' }, s, h('div', {}, this.query ? 'Keine Treffer gefunden.' : this.filter ? 'Keine passenden Nachrichten.' : 'Dieser Ordner ist leer.')));
+      this.msgsEl.replaceChildren(...[note, h('div', { class: 'list-empty' }, s, h('div', {}, this.query ? (wide ? 'Keine Treffer gefunden.' : 'Keine Treffer in diesem Ordner.') : this.filter ? 'Keine passenden Nachrichten.' : 'Dieser Ordner ist leer.'),
+        this.query && !wide ? h('button', { class: 'btn', style: { margin: '14px auto 0' }, onclick: () => this.setScope(true) }, 'In allen Ordnern suchen') : null)].filter(Boolean));
       return;
     }
-    const isSent = ['\\Sent', '\\Drafts'].includes(this.folderList().find((f) => f.path === this.folder)?.special);
-    const frag = [];
+    const outgoing = new Set(this.folderList().filter((f) => ['\\Sent', '\\Drafts'].includes(f.special)).map((f) => f.path));
+    const frag = note ? [note] : [];
     let lastGroup = null;
     for (const m of this.messages) {
+      const isSent = outgoing.has(m.folder);
       const g = groupLabel(m.date);
       if (g !== lastGroup) { frag.push(h('div', { class: 'group-head' }, g)); lastGroup = g; }
       const who = isSent ? (m.to[0] ? (m.to[0].name || m.to[0].address) + (m.to.length > 1 ? ` +${m.to.length - 1}` : '') : '(kein Empfänger)') : (m.from.name || m.from.address || '(unbekannt)');
       const whoAddr = isSent ? m.to[0]?.address : m.from.address;
-      const box = h('input', { type: 'checkbox', checked: this.selected.has(m.uid), onclick: (e) => { e.stopPropagation(); this.toggleSel(m.uid); } });
+      const box = h('input', { type: 'checkbox', checked: this.selected.has(m.key), onclick: (e) => { e.stopPropagation(); this.toggleSel(m.key); } });
       const row = h('div', {
-        class: `msg ${m.seen ? '' : 'unread'} ${this.selected.has(m.uid) ? 'selected' : ''}`, draggable: 'true', 'data-uid': m.uid,
-        onclick: (e) => this.clickMsg(m.uid, e),
-        ondblclick: () => { if (this.folderList().find((f) => f.path === this.folder)?.special === '\\Drafts') this.editDraft(m.uid); },
-        oncontextmenu: (e) => { e.preventDefault(); if (!this.selected.has(m.uid)) this.clickMsg(m.uid, {}); this.msgMenu(e); },
-        ondragstart: (e) => { const uids = this.selected.has(m.uid) ? [...this.selected] : [m.uid]; this.dragging = { accountId: this.accountId, uids }; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', `${uids.length} Nachricht(en)`); },
+        class: `msg ${m.seen ? '' : 'unread'} ${this.selected.has(m.key) ? 'selected' : ''}`, draggable: 'true', 'data-key': m.key,
+        onclick: (e) => this.clickMsg(m.key, e),
+        ondblclick: () => { if (this.special(m.folder) === '\\Drafts') this.editDraft(m.key); },
+        oncontextmenu: (e) => { e.preventDefault(); if (!this.selected.has(m.key)) this.clickMsg(m.key, {}); this.msgMenu(e); },
+        ondragstart: (e) => { const keys = this.selected.has(m.key) ? [...this.selected] : [m.key]; this.dragging = { accountId: this.accountId, keys }; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', `${keys.length} Nachricht(en)`); },
         ondragend: () => { this.dragging = null; },
       },
       avatar(isSent ? m.to[0]?.name : m.from.name, whoAddr), h('div', { class: 'sel-box' }, box),
       h('div', { class: 'who' }, who), h('div', { class: 'date' }, listDate(m.date)),
       h('div', { class: 'subj' }, m.subject || '(Kein Betreff)'),
       h('div', { class: 'icons' }, m.answered ? icon('reply', 'sm') : null, m.attachment ? icon('clip', 'sm') : null, m.flagged ? icon('flag', 'sm flagged') : null),
-      h('div', { class: 'prev' }, m.preview || '\u00a0'),
+      h('div', { class: 'prev' }, wide ? h('span', { class: 'in', title: m.folder }, this.folderOf(m.folder)?.label || m.folder) : null, m.preview || '\u00a0'),
       h('div', { class: 'quick' },
-        h('button', { class: 'icon-btn', title: m.seen ? 'Als ungelesen markieren' : 'Als gelesen markieren', onclick: (e) => { e.stopPropagation(); this.setFlag([m.uid], { seen: !m.seen }); } }, icon(m.seen ? 'unread' : 'read', 'sm')),
-        h('button', { class: 'icon-btn', title: m.flagged ? 'Kennzeichnung entfernen' : 'Kennzeichnen', onclick: (e) => { e.stopPropagation(); this.setFlag([m.uid], { flagged: !m.flagged }); } }, icon('flag', 'sm')),
-        h('button', { class: 'icon-btn', title: 'Löschen', onclick: (e) => { e.stopPropagation(); this.deleteMsgs([m.uid]); } }, icon('trash', 'sm'))));
+        h('button', { class: 'icon-btn', title: m.seen ? 'Als ungelesen markieren' : 'Als gelesen markieren', onclick: (e) => { e.stopPropagation(); this.setFlag([m.key], { seen: !m.seen }); } }, icon(m.seen ? 'unread' : 'read', 'sm')),
+        h('button', { class: 'icon-btn', title: m.flagged ? 'Kennzeichnung entfernen' : 'Kennzeichnen', onclick: (e) => { e.stopPropagation(); this.setFlag([m.key], { flagged: !m.flagged }); } }, icon('flag', 'sm')),
+        h('button', { class: 'icon-btn', title: 'Löschen', onclick: (e) => { e.stopPropagation(); this.deleteMsgs([m.key]); } }, icon('trash', 'sm'))));
       frag.push(row);
     }
     if (this.messages.length < this.total) frag.push(h('div', { class: 'loadmore' }, this.moreError
@@ -274,24 +319,24 @@ export class MailView {
     this.listPane.classList.toggle('multi', this.selected.size > 1);
   }
 
-  clickMsg(uid, e) {
-    if (e.ctrlKey || e.metaKey) return this.toggleSel(uid);
+  clickMsg(key, e) {
+    if (e.ctrlKey || e.metaKey) return this.toggleSel(key);
     if (e.shiftKey && this.anchor != null) {
-      const ids = this.messages.map((m) => m.uid);
-      const [a, b] = [ids.indexOf(this.anchor), ids.indexOf(uid)].sort((x, y) => x - y);
+      const ids = this.messages.map((m) => m.key);
+      const [a, b] = [ids.indexOf(this.anchor), ids.indexOf(key)].sort((x, y) => x - y);
       this.selected = new Set(ids.slice(a, b + 1));
       this.renderList(); this.renderRibbon(); this.showMultiInfo();
       return;
     }
-    this.selected = new Set([uid]); this.anchor = uid;
+    this.selected = new Set([key]); this.anchor = key;
     this.renderList();
-    this.openMessage(uid);
+    this.openMessage(key);
     this.el.classList.add('show-read');
   }
 
-  toggleSel(uid) {
-    this.selected.has(uid) ? this.selected.delete(uid) : this.selected.add(uid);
-    this.anchor = uid;
+  toggleSel(key) {
+    this.selected.has(key) ? this.selected.delete(key) : this.selected.add(key);
+    this.anchor = key;
     this.renderList(); this.renderRibbon();
     if (this.selected.size > 1) this.showMultiInfo();
     else if (this.selected.size === 1) this.openMessage([...this.selected][0]);
@@ -314,18 +359,19 @@ export class MailView {
   }
 
   // ---------- Lesebereich ----------
-  async openMessage(uid) {
+  async openMessage(key) {
+    const { uid, folder } = parseKey(key);
     this.closeCompose(true);
     const token = (this.readToken = Symbol());
     this.reader.className = 'reader';
     this.reader.replaceChildren(h('div', { class: 'loading-row' }, h('span', { class: 'spinner' })));
     try {
-      const msg = await get(`/api/accounts/${this.accountId}/message?${q({ folder: this.folder, uid, images: state.me.settings.loadImages ? 1 : '' })}`);
+      const msg = await get(`/api/accounts/${this.accountId}/message?${q({ folder, uid, images: state.me.settings.loadImages ? 1 : '' })}`);
       if (token !== this.readToken) return;
-      msg.accountId = this.accountId; msg.imagesShown = !!state.me.settings.loadImages;
+      msg.accountId = this.accountId; msg.key = key; msg.imagesShown = !!state.me.settings.loadImages;
       this.current = msg;
-      const lm = this.messages.find((m) => m.uid === uid);
-      if (lm && !lm.seen) { lm.seen = true; this.renderList(); this.bumpUnread(-1); }
+      const lm = this.messages.find((m) => m.key === key);
+      if (lm && !lm.seen) { lm.seen = true; this.renderList(); this.bumpUnread(folder, -1); }
       this.renderReader(msg);
       this.renderRibbon();
     } catch (e) {
@@ -333,15 +379,15 @@ export class MailView {
     }
   }
 
-  bumpUnread(n) {
-    const f = this.folderList().find((x) => x.path === this.folder);
+  bumpUnread(folder, n) {
+    const f = this.folderOf(folder);
     if (f) { f.unseen = Math.max(0, f.unseen + n); this.renderNav(); }
   }
 
   async showImages(msg) {
     try {
       const full = await get(`/api/accounts/${msg.accountId}/message?${q({ folder: msg.folder, uid: msg.uid, peek: 1, images: 1 })}`);
-      full.accountId = msg.accountId; full.remoteImages = 0; full.imagesShown = true;
+      full.accountId = msg.accountId; full.key = msg.key; full.remoteImages = 0; full.imagesShown = true;
       this.current = full; this.renderReader(full);
     } catch (e) { fail(e); }
   }
@@ -411,19 +457,19 @@ export class MailView {
 
   // ---------- Aktionsleiste ----------
   renderRibbon() {
-    const sel = this.selectedUids();
+    const sel = this.selectedKeys();
     const one = !!this.current && sel.length <= 1;
     const any = sel.length > 0;
-    const isDraft = this.folderList().find((f) => f.path === this.folder)?.special === '\\Drafts';
+    const isDraft = one && this.special(this.current.folder) === '\\Drafts';
     const b = (ic, label, fn, enabled = true, title, pri = false) => h('button', { class: `btn ghost ${pri ? 'pri' : ''}`, disabled: !enabled, onclick: fn, title: title || label }, icon(ic), h('span', {}, label));
-    const first = this.messages.find((m) => m.uid === sel[0]);
+    const first = this.messages.find((m) => m.key === sel[0]);
     this.ribbon.replaceChildren(...[
       h('button', { class: 'icon-btn back-btn', title: 'Zurück', onclick: () => this.el.classList.remove('show-read') }, icon('left')),
       b('trash', 'Löschen', () => this.deleteMsgs(sel), any, 'Löschen (Entf)', true),
       b('archive', 'Archivieren', () => this.archive(sel), any),
       b('move', 'Verschieben', (e) => this.moveMenu(e, sel), any),
       h('span', { class: 'sep' }),
-      isDraft && one ? b('draft', 'Bearbeiten', () => this.editDraft(this.current.uid), true) : null,
+      isDraft && one ? b('draft', 'Bearbeiten', () => this.editDraft(this.current.key), true) : null,
       b('reply', 'Antworten', () => this.reply('reply'), one && !isDraft, 'Antworten (Strg+R)', true),
       b('replyAll', 'Allen antworten', () => this.reply('replyAll'), one && !isDraft, 'Allen antworten (Strg+Umschalt+R)'),
       b('forward', 'Weiterleiten', () => this.reply('forward'), one, 'Weiterleiten (Strg+F)', true),
@@ -435,10 +481,10 @@ export class MailView {
     ].filter(Boolean));
   }
 
-  selectedUids() { return this.selected.size ? [...this.selected] : this.current ? [this.current.uid] : []; }
+  selectedKeys() { return this.selected.size ? [...this.selected] : this.current ? [this.current.key] : []; }
 
   msgMenu(e) {
-    const sel = this.selectedUids();
+    const sel = this.selectedKeys();
     if (!sel.length) return;
     const items = [
       { label: 'Antworten', icon: 'reply', fn: () => this.reply('reply') },
@@ -455,7 +501,7 @@ export class MailView {
     ];
     if (sel.length === 1) items.push('-',
       { label: 'Drucken', icon: 'print', fn: () => this.print() },
-      { label: 'Original herunterladen (.eml)', icon: 'code', fn: () => { location.href = `/api/accounts/${this.accountId}/message/source?${q({ folder: this.folder, uid: sel[0] })}`; } });
+      { label: 'Original herunterladen (.eml)', icon: 'code', fn: () => { location.href = `/api/accounts/${this.accountId}/message/source?${q(parseKey(sel[0]))}`; } });
     items.push('-', { label: 'Endgültig löschen', icon: 'trash', danger: true, fn: () => this.deleteMsgs(sel, true) });
     if (sel.length > 1) items.splice(0, 4);
     menu(e, items);
@@ -472,72 +518,83 @@ export class MailView {
     w.document.close(); w.focus(); setTimeout(() => w.print(), 300);
   }
 
-  moveMenu(e, uids) {
+  moveMenu(e, keys) {
     const all = this.folderList();
     const ns = all.some((f) => f.path.toUpperCase().startsWith('INBOX' + (f.delimiter || '.')));
     const depth = (f) => { let d = 0, p = f.parent; while (p) { if (!(ns && p.toUpperCase() === 'INBOX')) d++; p = all.find((x) => x.path === p)?.parent; } return d; };
-    const list = all.filter((f) => !f.noselect && f.path !== this.folder);
-    menu(e, [{ head: 'Verschieben nach' }, ...list.map((f) => ({ label: f.label, indent: depth(f), icon: FOLDER_ICON[f.special] || 'folder', fn: () => this.moveTo(f.path, uids) })),
+    const from = new Set(keys.map((k) => parseKey(k).folder));
+    const list = all.filter((f) => !f.noselect && !(from.size === 1 && from.has(f.path)));
+    menu(e, [{ head: 'Verschieben nach' }, ...list.map((f) => ({ label: f.label, indent: depth(f), icon: FOLDER_ICON[f.special] || 'folder', fn: () => this.moveTo(f.path, keys) })),
       '-', { label: 'Neuer Ordner …', icon: 'plus', fn: async () => {
         const name = await promptBox('Neuer Ordner', 'Name des Ordners'); if (!name) return;
-        try { const r = await post(`/api/accounts/${this.accountId}/folders`, { parent: '', name }); await this.moveTo(r.path, uids); await this.loadFolders(this.accountId); this.renderNav(); } catch (err) { fail(err); }
+        try { const r = await post(`/api/accounts/${this.accountId}/folders`, { parent: '', name }); await this.moveTo(r.path, keys); await this.loadFolders(this.accountId); this.renderNav(); } catch (err) { fail(err); }
       } }]);
   }
 
-  removeFromList(uids) {
-    const set = new Set(uids);
-    const idx = this.messages.findIndex((m) => set.has(m.uid));
-    this.messages = this.messages.filter((m) => !set.has(m.uid));
-    this.total -= uids.length;
+  removeFromList(keys) {
+    const set = new Set(keys);
+    const idx = this.messages.findIndex((m) => set.has(m.key));
+    const before = this.messages.length;
+    this.messages = this.messages.filter((m) => !set.has(m.key));
+    this.total -= before - this.messages.length;
     this.selected.clear();
     const next = this.messages[Math.min(Math.max(idx, 0), this.messages.length - 1)];
     this.renderList();
-    if (next && this.current && set.has(this.current.uid) && state.me.settings.autoAdvance !== false) { this.selected.add(next.uid); this.renderList(); this.openMessage(next.uid); }
+    if (next && this.current && set.has(this.current.key) && state.me.settings.autoAdvance !== false) { this.selected.add(next.key); this.renderList(); this.openMessage(next.key); }
     else this.closeReader();
   }
 
-  async moveTo(target, uids) {
-    if (!uids?.length) return;
-    try {
-      await post(`/api/accounts/${this.accountId}/messages/move`, { folder: this.folder, uids, target });
-      const label = this.folderList().find((f) => f.path === target)?.label || target;
-      this.removeFromList(uids);
-      toast(`${uids.length === 1 ? 'Nachricht' : `${uids.length} Nachrichten`} nach „${label}“ verschoben`);
-      this.loadFolders(this.accountId).then(() => this.renderNav());
-    } catch (e) { fail(e); }
+  // Führt eine Aktion je Ordner aus und liefert, was geklappt hat – scheitert ein Ordner, sind die anderen trotzdem erledigt
+  async perFolder(keys, action, body) {
+    const groups = new Map(), done = [];
+    for (const key of keys) { const { folder } = parseKey(key); groups.set(folder, [...(groups.get(folder) || []), key]); }
+    for (const [folder, list] of groups) {
+      try { await post(`/api/accounts/${this.accountId}/messages/${action}`, { folder, uids: list.map((k) => parseKey(k).uid), ...body }); done.push(...list); }
+      catch (e) { fail(e); }
+    }
+    return done;
   }
 
-  async deleteMsgs(uids, permanent = false) {
-    if (!uids.length) return;
-    const inTrash = this.folderList().find((f) => f.path === this.folder)?.special === '\\Trash';
-    if ((permanent || inTrash) && !await confirmBox(`${uids.length === 1 ? 'Diese Nachricht' : `${uids.length} Nachrichten`} endgültig löschen? Das kann nicht rückgängig gemacht werden.`, { ok: 'Endgültig löschen', danger: true })) return;
-    try {
-      await post(`/api/accounts/${this.accountId}/messages/delete`, { folder: this.folder, uids, permanent: permanent || inTrash });
-      this.removeFromList(uids);
-      toast(permanent || inTrash ? 'Endgültig gelöscht' : `${uids.length === 1 ? 'Nachricht' : `${uids.length} Nachrichten`} gelöscht`);
-      this.loadFolders(this.accountId).then(() => this.renderNav());
-    } catch (e) { fail(e); }
+  async moveTo(target, keys) {
+    if (!keys?.length) return;
+    const label = this.folderOf(target)?.label || target;
+    const move = keys.filter((k) => parseKey(k).folder !== target);
+    if (!move.length) return toast(`Liegt bereits in „${label}“`, 'info');
+    this.moved(await this.perFolder(move, 'move', { target }), (n) => `${plural(n)} nach „${label}“ verschoben`);
   }
 
-  async archive(uids) {
-    try {
-      await post(`/api/accounts/${this.accountId}/messages/archive`, { folder: this.folder, uids });
-      this.removeFromList(uids); toast('Archiviert');
-      this.loadFolders(this.accountId).then(() => this.renderNav());
-    } catch (e) { fail(e); }
+  async deleteMsgs(keys, permanent = false) {
+    if (!keys.length) return;
+    const forever = keys.filter((k) => permanent || this.special(parseKey(k).folder) === '\\Trash');
+    const rest = keys.filter((k) => !forever.includes(k));
+    if (forever.length && !await confirmBox(rest.length
+      ? `${forever.length} von ${keys.length} Nachrichten liegen bereits in „Gelöschte Elemente“ und werden endgültig gelöscht. Das kann nicht rückgängig gemacht werden.`
+      : `${keys.length === 1 ? 'Diese Nachricht' : plural(keys.length)} endgültig löschen? Das kann nicht rückgängig gemacht werden.`, { ok: 'Endgültig löschen', danger: true })) return;
+    const done = [...await this.perFolder(rest, 'delete', { permanent: false }), ...await this.perFolder(forever, 'delete', { permanent: true })];
+    this.moved(done, (n) => (rest.length ? `${plural(n)} gelöscht` : 'Endgültig gelöscht'));
   }
 
-  async setFlag(uids, flags) {
-    try {
-      await post(`/api/accounts/${this.accountId}/messages/flags`, { folder: this.folder, uids, ...flags });
-      let delta = 0;
-      for (const m of this.messages) if (uids.includes(m.uid)) {
-        if (flags.seen !== undefined && m.seen !== flags.seen) delta += flags.seen ? -1 : 1;
-        Object.assign(m, flags);
-      }
-      if (delta) this.bumpUnread(delta);
-      this.renderList(); this.renderRibbon();
-    } catch (e) { fail(e); }
+  async archive(keys) {
+    const target = this.folderBy('\\Archive')?.path;
+    const move = keys.filter((k) => parseKey(k).folder !== target);
+    if (!move.length) return toast('Liegt bereits im Archiv', 'info');
+    this.moved(await this.perFolder(move, 'archive'), () => 'Archiviert');
+  }
+
+  moved(done, text) {
+    if (!done.length) return;
+    this.removeFromList(done); toast(text(done.length));
+    this.loadFolders(this.accountId).then(() => this.renderNav());
+  }
+
+  async setFlag(keys, flags) {
+    const done = new Set(await this.perFolder(keys, 'flags', flags));
+    if (!done.size) return;
+    for (const m of this.messages) if (done.has(m.key)) {
+      if (flags.seen !== undefined && m.seen !== flags.seen) this.bumpUnread(m.folder, flags.seen ? -1 : 1);
+      Object.assign(m, flags);
+    }
+    this.renderList(); this.renderRibbon();
   }
 
   // ---------- Verfassen ----------
@@ -554,10 +611,11 @@ export class MailView {
     }
     this.openComposer({ mode, accountId: this.accountId, msg });
   }
-  async editDraft(uid) {
+  async editDraft(key) {
     const accountId = this.accountId;
+    const { uid, folder } = parseKey(key);
     try {
-      const msg = await get(`/api/accounts/${accountId}/message?${q({ folder: this.folder, uid, peek: 1, images: 1 })}`);
+      const msg = await get(`/api/accounts/${accountId}/message?${q({ folder, uid, peek: 1, images: 1 })}`);
       msg.accountId = accountId; msg.imagesShown = !!state.me.settings.loadImages;
       // Anhänge mitladen: Beim Speichern ersetzt der neue Entwurf den alten vollständig. Klappt das Laden nicht,
       // wird der Entwurf nicht geöffnet – sonst gingen sie beim nächsten Speichern verloren.
@@ -574,7 +632,7 @@ export class MailView {
     this.el.classList.add('show-read');
     const ctl = openCompose({
       ...opts, container: this.readPane, folders: this.folders,
-      onClose: (sent) => { if (this.compose === ctl) this.compose = null; if (sent) { this.loadFolders(this.accountId).then(() => this.renderNav()); if (['\\Sent', '\\Drafts'].includes(this.folderList().find((f) => f.path === this.folder)?.special)) this.loadList(true, { keep: true }); } },
+      onClose: (sent) => { if (this.compose === ctl) this.compose = null; if (sent) { this.loadFolders(this.accountId).then(() => this.renderNav()); if (this.wide ? opts.mode === 'draft' : ['\\Sent', '\\Drafts'].includes(this.special(this.folder))) this.loadList(true, { keep: true }); } },
     });
     this.compose = ctl;
   }
@@ -601,18 +659,18 @@ export class MailView {
     else if (ctrl && e.shiftKey && k === 'r') { e.preventDefault(); this.reply('replyAll'); }
     else if (ctrl && k === 'r') { e.preventDefault(); this.reply('reply'); }
     else if (ctrl && k === 'f' && this.current) { e.preventDefault(); this.reply('forward'); }
-    else if (ctrl && k === 'q') { e.preventDefault(); this.setFlag(this.selectedUids(), { seen: true }); }
-    else if (ctrl && k === 'u') { e.preventDefault(); this.setFlag(this.selectedUids(), { seen: false }); }
-    else if (k === 'delete' || (k === 'backspace' && ctrl)) { e.preventDefault(); this.deleteMsgs(this.selectedUids(), e.shiftKey); }
+    else if (ctrl && k === 'q') { e.preventDefault(); this.setFlag(this.selectedKeys(), { seen: true }); }
+    else if (ctrl && k === 'u') { e.preventDefault(); this.setFlag(this.selectedKeys(), { seen: false }); }
+    else if (k === 'delete' || (k === 'backspace' && ctrl)) { e.preventDefault(); this.deleteMsgs(this.selectedKeys(), e.shiftKey); }
     else if (k === 'arrowdown' || k === 'arrowup' || k === 'j' || k === 'k') {
       if (!this.messages.length) return;
       e.preventDefault();
-      const cur = this.current?.uid ?? this.anchor;
-      let i = this.messages.findIndex((m) => m.uid === cur);
+      const cur = this.current?.key ?? this.anchor;
+      let i = this.messages.findIndex((m) => m.key === cur);
       i = (k === 'arrowdown' || k === 'j') ? Math.min(this.messages.length - 1, i + 1) : Math.max(0, i - 1);
       const m = this.messages[i];
-      this.clickMsg(m.uid, {});
-      this.msgsEl.querySelector(`[data-uid="${m.uid}"]`)?.scrollIntoView({ block: 'nearest' });
+      this.clickMsg(m.key, {});
+      this.msgsEl.querySelector(`[data-key="${CSS.escape(m.key)}"]`)?.scrollIntoView({ block: 'nearest' });
     } else if (k === 'f5') { e.preventDefault(); this.refresh(); }
   }
 }

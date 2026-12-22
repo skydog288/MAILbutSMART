@@ -50,6 +50,7 @@ export async function getClient(account) {
 }
 
 export function dropClient(accountId) {
+  searches.delete(accountId);
   const e = pool.get(accountId);
   if (e) { pool.delete(accountId); e.client.logout().catch(() => {}); }
   // Überwachung nicht beenden, sondern neu verbinden: Sie wird von allen offenen Browser-Tabs geteilt.
@@ -61,6 +62,7 @@ export function dropClient(accountId) {
 // Unbenutzte Verbindungen nach 10 Minuten schließen
 setInterval(() => {
   for (const [id, e] of pool) if (Date.now() - e.lastUse > 600_000) { pool.delete(id); e.client.logout().catch(() => {}); }
+  for (const [id, s] of searches) if (Date.now() - s.lastUse > 600_000) searches.delete(id);
 }, 60_000).unref();
 
 export function friendlyError(err) {
@@ -204,15 +206,21 @@ function summarize(msg) {
   };
 }
 
+function criteria(search, filter) {
+  const crit = {};
+  if (search) crit.or = [{ subject: search }, { from: search }, { to: search }, { body: search }];
+  if (filter === 'unseen') crit.seen = false;
+  if (filter === 'flagged') crit.flagged = true;
+  if (filter === 'attachment') crit.header = { 'content-type': 'multipart/mixed' };
+  return crit;
+}
+const LIST_FIELDS = { uid: true, envelope: true, flags: true, bodyStructure: true, size: true, internalDate: true };
+
 export async function listMessages(account, folder, { page = 0, pageSize = 50, search = '', filter = '' } = {}) {
   return withMailbox(account, folder, async (client) => {
     const total = client.mailbox.exists;
     let uids = null;
-    const crit = {};
-    if (search) crit.or = [{ subject: search }, { from: search }, { to: search }, { body: search }];
-    if (filter === 'unseen') crit.seen = false;
-    if (filter === 'flagged') crit.flagged = true;
-    if (filter === 'attachment') crit.header = { 'content-type': 'multipart/mixed' };
+    const crit = criteria(search, filter);
     if (Object.keys(crit).length) {
       uids = (await client.search(crit, { uid: true })) || [];
       uids.sort((a, b) => b - a);
@@ -231,7 +239,7 @@ export async function listMessages(account, folder, { page = 0, pageSize = 50, s
       range = `${lo}:${hi}`;
     }
     const out = [];
-    for await (const m of client.fetch(range, { uid: true, envelope: true, flags: true, bodyStructure: true, size: true, internalDate: true }, { uid: useUid })) {
+    for await (const m of client.fetch(range, LIST_FIELDS, { uid: useUid })) {
       out.push(summarize(m));
     }
     out.sort((a, b) => b.uid - a.uid);
@@ -240,6 +248,96 @@ export async function listMessages(account, folder, { page = 0, pageSize = 50, s
     if (res.messages.length) await addPreviews(account, folder, res.messages).catch(() => {});
     return res;
   });
+}
+
+// ---------- Suche über alle Ordner eines Kontos ----------
+// Die Trefferliste (nur Ordner, UID, Datum) bleibt kurz im Speicher: Beim Weiterblättern müsste sonst jedes Mal
+// das ganze Postfach neu durchsucht werden. Je Konto wird nur die letzte Suche gemerkt.
+const searches = new Map(); // accountId -> { key, hits, failed, lastUse }
+
+// Neueste zuerst. „Alle Nachrichten“ (Gmail) enthält alles aus den anderen Ordnern noch einmal –
+// von dort zählt nur, was sonst nirgends liegt (z. B. Archiviertes).
+export function mergeHits(hits) {
+  const elsewhere = new Set(hits.filter((x) => !x.virtual && x.messageId).map((x) => x.messageId));
+  return hits.filter((x) => !(x.virtual && elsewhere.has(x.messageId)))
+    .sort((a, b) => b.date - a.date || a.folder.localeCompare(b.folder) || b.uid - a.uid)
+    .map(({ folder, uid, date }) => ({ folder, uid, date }));
+}
+
+const chunks = (list, n) => Array.from({ length: Math.ceil(list.length / n) }, (_, i) => list.slice(i * n, i * n + n));
+
+// Fehler, der nur einen Ordner betrifft? Ohne Verbindung braucht man es bei den übrigen nicht mehr zu versuchen.
+function folderOnly(client, err) { if (!client.usable) throw err.status ? err : friendlyError(err); }
+
+async function findAll(account, crit, aborted) {
+  const list = await (await getClient(account)).list();
+  const has = (f, flag) => f.flags?.has(flag);
+  const hasAll = list.some((f) => has(f, '\\All'));
+  // Neben „Alle Nachrichten“ sind auch „Markiert“ und „Wichtig“ nur Ansichten auf dieselben Mails
+  const folders = list.filter((f) => !has(f, '\\Noselect') && !has(f, '\\NonExistent') && !(hasAll && (has(f, '\\Flagged') || has(f, '\\Important'))));
+  const hits = [], failed = [];
+  let lastError;
+  for (const f of folders) {
+    if (aborted()) return null;
+    const client = await getClient(account);
+    try {
+      // Die Sperre gilt nur je Ordner – dazwischen kommen andere Anfragen (z. B. Mail öffnen) an die Reihe
+      const found = await withMailbox(account, f.path, async (c) => {
+        if (!c.mailbox.exists) return [];
+        const uids = await c.search(crit, { uid: true });
+        if (!uids) throw new Error('Suche abgelehnt');
+        const out = [];
+        // In Paketen: Sehr lange Befehlszeilen lehnen manche Server ab
+        for (const part of chunks(uids, 500)) {
+          if (aborted()) break;
+          for await (const m of c.fetch(part.join(','), { uid: true, internalDate: true, envelope: hasAll }, { uid: true })) {
+            out.push({ folder: f.path, uid: m.uid, date: +new Date(m.internalDate || 0), virtual: has(f, '\\All'), messageId: m.envelope?.messageId });
+          }
+        }
+        return out;
+      }, true);
+      for (const x of found) hits.push(x);
+    } catch (err) { folderOnly(client, err); failed.push(f.path); lastError = err; }
+  }
+  if (failed.length && failed.length === folders.length) throw friendlyError(lastError);
+  return aborted() ? null : { hits: mergeHits(hits), failed };
+}
+
+// more: Fortsetzung einer Suche – dann gilt die gemerkte Trefferliste. Liefert null, wenn die Anfrage abgebrochen wurde.
+export async function searchAll(account, { page = 0, pageSize = 50, search, filter = '', more = false, aborted = () => false }) {
+  const key = JSON.stringify([search, filter]);
+  let s = searches.get(account.id);
+  if (!s || s.key !== key || !(more || page > 0)) {
+    s = await findAll(account, criteria(search, filter), aborted);
+    if (!s) return null;
+    s.key = key; s.lastUse = Date.now();
+    searches.set(account.id, s);
+  }
+  s.lastUse = Date.now();
+  const got = new Map(); // Treffer -> Nachricht
+  for (;;) {
+    const slice = s.hits.slice(page * pageSize, page * pageSize + pageSize);
+    const open = slice.filter((x) => !got.has(x));
+    if (!open.length) return { total: s.hits.length, messages: slice.map((x) => got.get(x)), failed: s.failed };
+    const gone = new Set();
+    for (const folder of new Set(open.map((x) => x.folder))) {
+      if (aborted()) return null;
+      const byUid = new Map(open.filter((x) => x.folder === folder).map((x) => [x.uid, x]));
+      const client = await getClient(account);
+      try {
+        const messages = await withMailbox(account, folder, async (c) => {
+          const out = [];
+          for await (const m of c.fetch([...byUid.keys()].join(','), LIST_FIELDS, { uid: true })) if (byUid.has(m.uid)) out.push({ ...summarize(m), folder });
+          return out;
+        }, true);
+        if (messages.length) await addPreviews(account, folder, messages).catch(() => {});
+        for (const m of messages) got.set(byUid.get(m.uid), m);
+      } catch (err) { folderOnly(client, err); /* Ordner inzwischen gelöscht */ }
+      for (const x of byUid.values()) if (!got.has(x)) gone.add(x);
+    }
+    // Inzwischen verschoben oder gelöscht: aus der Trefferliste nehmen und die Seite auffüllen
+    if (gone.size) s.hits = s.hits.filter((x) => !gone.has(x));
+  }
 }
 
 // Kurze Textvorschau (erste ~140 Zeichen) wie in Outlook

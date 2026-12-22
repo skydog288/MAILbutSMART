@@ -146,6 +146,9 @@ select.input { appearance: none; background-image: url("data:image/svg+xml,%3Csv
 .list-head { display: flex; align-items: center; gap: 8px; padding: 12px 12px 8px 16px; }
 .list-head h3 { margin: 0; font-size: 16px; font-weight: 700; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .filters { display: flex; gap: 4px; padding: 0 12px 8px 14px; border-bottom: 1px solid var(--line); }
+.filters[hidden], .icon-btn[hidden] { display: none; }
+.filters.scope { align-items: center; border-bottom: 0; color: var(--muted); font-size: 12.5px; }
+.filters.scope span { margin-right: 4px; }
 .chip { height: 26px; padding: 0 10px; border-radius: 13px; border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; font-size: 12.5px; }
 .chip:hover { color: var(--text); border-color: var(--line-2); }
 .chip.active { background: var(--orange-soft); border-color: rgba(242, 140, 40, .45); color: var(--orange); }
@@ -168,6 +171,8 @@ select.input { appearance: none; background-image: url("data:image/svg+xml,%3Csv
 .msg .icons { grid-column: 3; grid-row: 2 / span 2; display: flex; gap: 3px; justify-content: flex-end; align-items: flex-start; color: var(--muted); }
 .msg .icons .flagged { color: var(--danger); }
 .msg .prev { grid-column: 2; color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.msg .prev .in { display: inline-block; max-width: 45%; margin-right: 6px; padding: 0 6px; border-radius: 5px; background: var(--ice-soft); color: var(--ice); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+.list-note { display: flex; gap: 8px; padding: 8px 14px; color: var(--muted); border-bottom: 1px solid var(--line); }
 .msg .quick { position: absolute; right: 8px; top: 30px; display: none; gap: 2px; background: var(--panel-3); border-radius: 7px; padding: 2px; }
 .msg:hover .quick { display: flex; }
 .msg .quick .icon-btn { width: 28px; height: 28px; }
@@ -358,7 +363,7 @@ table.users th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
 @keyframes up { from { transform: translateY(10px); opacity: 0; } }
 .spinner { width: 18px; height: 18px; border: 2px solid var(--line-2); border-top-color: var(--orange); border-radius: 50%; animation: spin .8s linear infinite; display: inline-block; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.loading-row { display: flex; justify-content: center; padding: 30px; }
+.loading-row { gap: 10px; align-items: center; display: flex; justify-content: center; padding: 30px; }
 
 /* ---------- Mobil / schmal ---------- */
 .back-btn { display: none; }

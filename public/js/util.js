@@ -3,7 +3,7 @@ export const state = { me: null, accounts: [], signatures: [] };
 
 // ---------- API ----------
 export async function api(path, opts = {}) {
-  const o = { method: opts.method || 'GET', headers: { 'X-MBS': '1' }, credentials: 'same-origin' };
+  const o = { method: opts.method || 'GET', headers: { 'X-MBS': '1' }, credentials: 'same-origin', signal: opts.signal };
   if (opts.form) o.body = opts.form;
   else if (opts.body !== undefined) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(opts.body); }
   const r = await fetch(path, o);
