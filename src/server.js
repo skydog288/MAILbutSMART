@@ -625,6 +625,13 @@ app.post('/api/accounts/:id/folders/read', auth, wrap(async (req, res) => { awai
 // ---------- Nachrichten ----------
 app.get('/api/accounts/:id/messages', auth, wrap(async (req, res) => {
   const { folder = 'INBOX', page = 0, search = '', filter = '' } = req.query;
+  if (req.query.all === '1') { // Suche über alle Ordner
+    const text = String(search).trim().slice(0, 200);
+    if (!text) throw bad('Bitte einen Suchbegriff angeben.');
+    // Wer weitertippt, bricht die vorige Suche ab – sie soll den Mailserver dann nicht weiter beschäftigen
+    const r = await imap.searchAll(acc(req), { page: Math.max(0, Math.floor(Number(page)) || 0), search: text, filter, more: req.query.more === '1', aborted: () => res.destroyed });
+    return r && res.json(r);
+  }
   res.json(await imap.listMessages(acc(req), folder, { page: Number(page), search: String(search).slice(0, 200), filter }));
 }));
 app.get('/api/accounts/:id/message', auth, wrap(async (req, res) => {

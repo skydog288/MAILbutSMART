@@ -63,7 +63,7 @@
 **E-Mail**
 - Hetzner ist voreingestellt (`mail.your-server.de`, IMAP 993 / SMTP 587) – E-Mail-Adresse und Passwort genügen
 - Ordner anlegen, umbenennen, löschen und leeren; Nachrichten per Drag & Drop verschieben
-- Suche über Betreff, Absender und Text; Filter für Ungelesen, Gekennzeichnet und Mit Anhang
+- Suche über Betreff, Absender, Empfänger und Text – im geöffneten Ordner oder über alle Ordner des Postfachs; Filter für Ungelesen, Gekennzeichnet und Mit Anhang
 - Mehrfachauswahl (Strg/Umschalt), Rechtsklick-Menüs, Archivieren, Junk, Drucken, .eml herunterladen
 - Entwürfe werden alle 90 Sekunden gesichert; Hinweis, wenn im Text ein Anhang erwähnt wird, aber keiner dabei ist
 - Maximale Größe und Anzahl der Anhänge stellt der Admin unter **Einstellungen → Anhänge** ein; zu große Dateien werden schon beim Anhängen abgewiesen
