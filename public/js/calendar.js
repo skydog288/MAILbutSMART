@@ -1,9 +1,14 @@
 // MAILbutSMART – Kalender (Tag / Arbeitswoche / Woche / Monat)
-import { get, post, h, icon, toast, fail, dialog, confirmBox, choiceBox, startOfDay, addDays, startOfWeek, sameDay, pad, localISO, localDate } from './util.js';
+import { get, post, h, icon, toast, fail, dialog, confirmBox, choiceBox, startOfDay, addDays, startOfWeek, sameDay, pad, localISO, localDate, berlinISO, once } from './util.js';
 
 const HOUR = 48; // Pixel je Stunde
 const DOW = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
 const fmtTime = (d) => new Date(d).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+
+function reminderText(min) {
+  const n = Math.abs(min), [v, one, many] = n && n % 1440 === 0 ? [n / 1440, 'Tag', 'Tage'] : n && n % 60 === 0 ? [n / 60, 'Stunde', 'Stunden'] : [n, 'Minute', 'Minuten'];
+  return `${v} ${v === 1 ? one : many} ${min < 0 ? 'nach Beginn' : 'vorher'}`;
+}
 
 export class CalendarView {
   constructor() {
@@ -222,6 +227,9 @@ export class CalendarView {
     const lastCal = localStorage.getItem('mbs.lastcal');
     const s0 = ev ? new Date(ev.allDay ? ev.start + 'T00:00' : ev.start) : new Date(start);
     const e0 = ev ? new Date(ev.allDay ? ev.end + 'T00:00' : ev.end) : new Date(s0.getTime() + 3600_000);
+    // Werte, die der Dialog nicht kennt (z. B. 10 Minuten vorher), als eigenen Eintrag anbieten – sonst gingen sie beim Speichern verloren
+    const keepReminder = ev?.reminder != null && !['0', '5', '15', '30', '60', '1440'].includes(String(ev.reminder)) ? String(ev.reminder) : null;
+    const keepRepeat = ev?.rrule && !['daily', 'weekly', 'monthly', 'yearly'].includes(ev.rrule.toLowerCase()) ? ev.rrule.toLowerCase() : null;
     const f = {
       title: h('input', { class: 'input', placeholder: 'Titel hinzufügen', value: ev?.title || '', style: { fontSize: '16px', height: '42px' } }),
       calendar: h('select', { class: 'input' }, cals.map((c) => h('option', { value: c.id, selected: ev ? c.id === ev.calendarId : c.id === (lastCal && cals.some((x) => x.id === lastCal) ? lastCal : cals[0]?.id) }, `${c.name} · ${c.source}`))),
@@ -231,29 +239,50 @@ export class CalendarView {
       ed: h('input', { class: 'input', type: 'date', value: localDate(ev?.allDay ? e0 : e0) }),
       et: h('input', { class: 'input', type: 'time', value: `${pad(e0.getHours())}:${pad(e0.getMinutes())}`, step: 900 }),
       location: h('input', { class: 'input', placeholder: 'Ort oder Besprechungslink', value: ev?.location || '' }),
-      repeat: h('select', { class: 'input' }, [['', 'Keine Wiederholung'], ['daily', 'Täglich'], ['weekly', 'Wöchentlich'], ['monthly', 'Monatlich'], ['yearly', 'Jährlich']].map(([v, l]) => h('option', { value: v, selected: (ev?.rrule || '').toLowerCase() === v }, l))),
-      reminder: h('select', { class: 'input' }, [['', 'Keine Erinnerung'], ['0', 'Zum Termin'], ['5', '5 Minuten vorher'], ['15', '15 Minuten vorher'], ['30', '30 Minuten vorher'], ['60', '1 Stunde vorher'], ['1440', '1 Tag vorher']].map(([v, l]) => h('option', { value: v, selected: String(ev?.reminder ?? (isNew ? '15' : '')) === v }, l))),
+      repeat: h('select', { class: 'input' }, [['', 'Keine Wiederholung'], ['daily', 'Täglich'], ['weekly', 'Wöchentlich'], ['monthly', 'Monatlich'], ['yearly', 'Jährlich'],
+        ...(keepRepeat ? [[keepRepeat, 'Eigene Wiederholung (beibehalten)']] : [])].map(([v, l]) => h('option', { value: v, selected: (ev?.rrule || '').toLowerCase() === v }, l))),
+      reminder: h('select', { class: 'input' }, [['', 'Keine Erinnerung'], ['0', 'Zum Termin'], ['5', '5 Minuten vorher'], ['15', '15 Minuten vorher'], ['30', '30 Minuten vorher'], ['60', '1 Stunde vorher'], ['1440', '1 Tag vorher'],
+        ...(keepReminder ? [[keepReminder, reminderText(ev.reminder)]] : [])].map(([v, l]) => h('option', { value: v, selected: String(ev?.reminder ?? (isNew ? '15' : '')) === v }, l))),
       description: h('textarea', { class: 'input', placeholder: 'Beschreibung', rows: 4 }, ev?.description || ''),
     };
     const timeEls = [f.st, f.et];
     const syncAllDay = () => timeEls.forEach((x) => { x.style.display = f.allDay.checked ? 'none' : ''; });
-    f.allDay.addEventListener('change', syncAllDay); syncAllDay();
+    syncAllDay();
+    f.allDay.addEventListener('change', () => {
+      syncAllDay();
+      // Aus einem ganztägigen wird ein Termin mit Uhrzeit: 0–0 Uhr wäre kein gültiger Zeitraum
+      if (!f.allDay.checked && endVal() <= startVal()) { f.st.value = '09:00'; f.et.value = '10:00'; f.ed.value = f.sd.value; dur = endVal() - startVal(); }
+    });
     // Ende mitziehen, wenn Beginn verschoben wird
     let dur = e0 - s0;
     const startVal = () => new Date(`${f.sd.value}T${f.st.value || '00:00'}`);
+    const endVal = () => new Date(`${f.ed.value}T${f.et.value || '00:00'}`);
+    const times = () => (f.allDay.checked ? [f.sd.value, f.ed.value] : [f.sd.value, f.st.value, f.ed.value, f.et.value]).join() + f.allDay.checked;
+    const times0 = times();
     [f.sd, f.st].forEach((x) => x.addEventListener('change', () => { const ne = new Date(startVal().getTime() + dur); f.ed.value = localDate(ne); f.et.value = `${pad(ne.getHours())}:${pad(ne.getMinutes())}`; }));
-    [f.ed, f.et].forEach((x) => x.addEventListener('change', () => { dur = new Date(`${f.ed.value}T${f.et.value || '00:00'}`) - startVal(); }));
+    [f.ed, f.et].forEach((x) => x.addEventListener('change', () => { dur = endVal() - startVal(); }));
     const err = h('div', { class: 'err' });
 
-    const save = async () => {
+    const save = once(async () => {
       err.textContent = '';
       const allDay = f.allDay.checked;
       const data = {
         title: f.title.value.trim() || '(Ohne Titel)', calendarId: f.calendar.value, allDay,
-        start: allDay ? f.sd.value : `${f.sd.value}T${f.st.value}`, end: allDay ? f.ed.value : `${f.ed.value}T${f.et.value}`,
         location: f.location.value.trim(), description: f.description.value, repeat: f.repeat.value, reminder: f.reminder.value, uid: ev?.uid,
       };
-      if ((allDay ? data.end < data.start : new Date(data.end) <= new Date(data.start))) { err.textContent = 'Das Ende muss nach dem Beginn liegen.'; return; }
+      const s = startVal(), e = endVal();
+      if (isNaN(s) || isNaN(e)) { err.textContent = 'Bitte Datum und Uhrzeit vollständig angeben.'; return; }
+      if ((isNew || times() !== times0) && (allDay ? f.ed.value < f.sd.value : e <= s)) { err.textContent = 'Das Ende muss nach dem Beginn liegen.'; return; }
+      Object.assign(data, allDay ? { start: f.sd.value, end: f.ed.value } : { start: berlinISO(s), end: berlinISO(e) });
+      if (!isNew) {
+        // Nur schicken, was geändert wurde: Sonst überschriebe z. B. der Text eines Einzeltermins den der ganzen Serie
+        if (times() === times0) { delete data.start; delete data.end; }
+        if (data.title === ev.title) delete data.title;
+        if (data.location === ev.location) delete data.location;
+        if (data.description === ev.description) delete data.description;
+        if (data.reminder === String(ev.reminder ?? '')) delete data.reminder;
+        if (keepRepeat && data.repeat === keepRepeat) delete data.repeat;
+      }
       let scope = 'series';
       if (!isNew && ev.recurring) {
         scope = await choiceBox('Dies ist ein Serientermin. Was möchtest du ändern?', [
@@ -267,8 +296,8 @@ export class CalendarView {
         else await post('/api/calendar/events/update', { ...data, id: ev.id, occurrence: ev.occurrence, scope });
         d.close(); toast(isNew ? 'Termin angelegt' : 'Termin gespeichert'); this.load();
       } catch (e) { err.textContent = e.message; }
-    };
-    const remove = async () => {
+    });
+    const remove = once(async () => {
       let scope = 'series';
       if (ev.recurring) {
         scope = await choiceBox(`„${ev.title}“ ist ein Serientermin. Was möchtest du löschen?`, [
@@ -276,7 +305,7 @@ export class CalendarView {
         if (!scope) return;
       } else if (!await confirmBox(`Termin „${ev.title}“ löschen?`, { ok: 'Löschen', danger: true })) return;
       try { await post('/api/calendar/events/delete', { id: ev.id, occurrence: ev.occurrence, scope }); d.close(); toast(scope === 'occurrence' ? 'Termin aus der Serie gelöscht' : 'Termin gelöscht'); this.load(); } catch (e) { fail(e); }
-    };
+    });
     const d = dialog({
       title: isNew ? 'Neuer Termin' : 'Termin bearbeiten',
       body: h('div', { class: 'dialog-body stack' },

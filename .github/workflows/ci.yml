@@ -36,9 +36,15 @@ jobs:
       - name: Syntax prüfen
         run: for f in src/*.js public/js/*.js; do node --check "$f"; done
 
+      # Maven Central begrenzt die Zahl der Abrufe (HTTP 429) – darum zwischenspeichern und bei Fehlern wiederholen
+      - uses: actions/cache@v4
+        with:
+          path: greenmail.jar
+          key: greenmail-${{ env.GREENMAIL_SHA256 }}
+
       - name: Test-Mailserver (GreenMail) starten
         run: |
-          curl -sSfL -o greenmail.jar "https://repo1.maven.org/maven2/com/icegreen/greenmail-standalone/${GREENMAIL_VERSION}/greenmail-standalone-${GREENMAIL_VERSION}.jar"
+          [ -f greenmail.jar ] || curl -sSfL --retry 6 --retry-all-errors --retry-max-time 180 -o greenmail.jar "https://repo1.maven.org/maven2/com/icegreen/greenmail-standalone/${GREENMAIL_VERSION}/greenmail-standalone-${GREENMAIL_VERSION}.jar"
           echo "${GREENMAIL_SHA256}  greenmail.jar" | sha256sum -c -
           nohup java -Dgreenmail.setup.test.all -Dgreenmail.auth.disabled -Dgreenmail.hostname=127.0.0.1 -Dgreenmail.api.port=8099 -jar greenmail.jar > greenmail.log 2>&1 &
           for i in $(seq 60); do (echo > /dev/tcp/127.0.0.1/3993) 2>/dev/null && (echo > /dev/tcp/127.0.0.1/3465) 2>/dev/null && exit 0; sleep 1; done

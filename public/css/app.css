@@ -367,7 +367,11 @@ table.users th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
   .back-btn { display: inline-grid; }
   .cal { grid-template-columns: 1fr; }
   .cal-side { display: none; }
-  .settings { grid-template-columns: 1fr; }
+  .cal-bar { flex-wrap: wrap; }
+  .cal-bar h2 { font-size: 16px; order: -1; width: 100%; margin: 0; }
+  .cal-bar .seg { flex: 1 0 100%; }
+  .cal-bar .seg button { flex: 1; padding: 0 4px; }
+  .settings { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .settings nav { display: flex; overflow: auto; border-right: 0; border-bottom: 1px solid var(--line); }
   .settings nav button { width: auto; flex: none; }
   .compose.popout { inset: 0; width: auto; height: auto; border-radius: 0; }

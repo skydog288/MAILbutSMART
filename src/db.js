@@ -168,6 +168,7 @@ function CREATE_EXTRA() {
   const acols = db.prepare('PRAGMA table_info(autoreply)').all().map((c) => c.name);
   if (!acols.includes('sent_day')) db.exec('ALTER TABLE autoreply ADD COLUMN sent_day TEXT');
   if (!acols.includes('sent_count')) db.exec('ALTER TABLE autoreply ADD COLUMN sent_count INTEGER NOT NULL DEFAULT 0');
+  if (!acols.includes('enabled_at')) db.exec('ALTER TABLE autoreply ADD COLUMN enabled_at TEXT'); // ab wann beantwortet wird
   // Anmeldeversuche dauerhaft speichern, damit ein Neustart die Sperre nicht aufhebt
   db.exec('CREATE TABLE IF NOT EXISTS login_attempts (key TEXT NOT NULL, ts INTEGER NOT NULL)');
   db.exec('CREATE INDEX IF NOT EXISTS login_attempts_key ON login_attempts (key, ts)');

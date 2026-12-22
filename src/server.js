@@ -715,11 +715,16 @@ app.put('/api/accounts/:id/autoreply', auth, jsonLarge, (req, res) => {
   const a = acc(req);
   const { enabled, start_at, end_at, subject, html } = req.body || {};
   if (enabled && !String(html || '').replace(/<[^>]+>/g, '').trim()) throw bad('Bitte einen Text für die Abwesenheitsnotiz eingeben.');
-  db.prepare(`INSERT INTO autoreply (account_id, enabled, start_at, end_at, subject, html, last_uid, replied) VALUES (?, ?, ?, ?, ?, ?, 0, '{}')
+  if ([start_at, end_at].some((t) => t && isNaN(new Date(t)))) throw bad('Bitte einen gültigen Zeitraum angeben.');
+  if (start_at && end_at && new Date(end_at) <= new Date(start_at)) throw bad('Das Ende muss nach dem Beginn liegen.');
+  // War die Notiz bis eben nicht aktiv, zählen nur Mails ab jetzt (bzw. ab dem geplanten Beginn)
+  const old = db.prepare('SELECT enabled, start_at, end_at FROM autoreply WHERE account_id = ?').get(a.id);
+  const fresh = enabled && !(isActive(old) && isActive({ enabled, start_at, end_at })) ? 1 : 0;
+  db.prepare(`INSERT INTO autoreply (account_id, enabled, start_at, end_at, subject, html, last_uid, replied, enabled_at) VALUES (@id, @enabled, @start, @end, @subject, @html, 0, '{}', @now)
     ON CONFLICT(account_id) DO UPDATE SET enabled = excluded.enabled, start_at = excluded.start_at, end_at = excluded.end_at, subject = excluded.subject, html = excluded.html,
-    last_uid = CASE WHEN autoreply.enabled = 0 AND excluded.enabled = 1 THEN 0 ELSE autoreply.last_uid END,
+    last_uid = CASE WHEN @fresh THEN 0 ELSE autoreply.last_uid END, enabled_at = CASE WHEN @fresh THEN excluded.enabled_at ELSE autoreply.enabled_at END,
     replied = CASE WHEN autoreply.enabled = 0 AND excluded.enabled = 1 THEN '{}' ELSE autoreply.replied END`)
-    .run(a.id, enabled ? 1 : 0, start_at || null, end_at || null, subject || 'Abwesenheitsnotiz', html || '');
+    .run({ id: a.id, enabled: enabled ? 1 : 0, start: start_at || null, end: end_at || null, subject: subject || 'Abwesenheitsnotiz', html: html || '', now: new Date().toISOString(), fresh });
   res.json({ ok: true });
 });
 

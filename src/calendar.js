@@ -150,7 +150,10 @@ const recurs = (ics) => /^(RRULE|RDATE)/im.test(ics);
 const brokenRules = new Set(); // Prüfsummen von Terminen mit defekter Regel – damit sie nur einmal Zeit kosten
 
 function expand(ics, from, to, meta) {
-  if (!recurs(ics)) return expandAll(ics, from, to, meta);
+  // Ein einzelner beschädigter Termin darf nie den ganzen Kalender leeren
+  if (!recurs(ics)) {
+    try { return expandAll(ics, from, to, meta); } catch (e) { console.warn(`[kalender] Termin nicht lesbar, er wird ausgelassen: ${e.message}`); return []; }
+  }
   const key = crypto.createHash('sha1').update(ics).digest('base64');
   if (!brokenRules.has(key)) {
     try { return limited(() => expandAll(ics, from, to, meta)); } catch (e) {
@@ -190,23 +193,24 @@ function expandAll(ics, from, to, meta, single = false) {
   if (!masters.length) { masters = exceptions; exceptions = []; }
   for (const v of masters) {
     const ev = new ICAL.Event(v);
+    if (!ev.startDate) continue; // ohne DTSTART nicht darstellbar
     const own = exceptions.filter((ex) => ex.getFirstPropertyValue('uid') === ev.uid);
     for (const ex of own) ev.relateException(ex);
-    const allDay = ev.startDate?.isDate || false;
     const base = {
       ...meta, uid: ev.uid, title: ev.summary || '(Ohne Titel)', location: ev.location || '', description: ev.description || '',
-      allDay, recurring: !single && ev.isRecurring(), rrule: single ? '' : v.getFirstPropertyValue('rrule')?.freq || '',
-      reminder: (() => { const a = v.getFirstSubcomponent('valarm'); const t = a?.getFirstPropertyValue('trigger'); return t ? Math.round(-t.toSeconds() / 60) : null; })(),
+      recurring: !single && ev.isRecurring(), rrule: single ? '' : v.getFirstPropertyValue('rrule')?.freq || '',
+      reminder: currentReminder(v),
     };
     const push = (s, e, extra = {}) => {
       const start = s.toJSDate(), end = (e || s).toJSDate();
       if (end < from || start > to) return;
+      const allDay = s.isDate; // geänderte Einzeltermine können von der Serie abweichen
       let endStr = end.toISOString();
       if (allDay) { // DTEND ist bei ganztägigen Terminen exklusiv → letzter Tag inklusive
         const ed = (e || s).clone(); if (e && e.compare(s) > 0) ed.adjust(-1, 0, 0, 0);
         endStr = ed.toString().slice(0, 10);
       }
-      out.push({ ...base, ...extra, start: allDay ? s.toString().slice(0, 10) : start.toISOString(), end: endStr });
+      out.push({ ...base, ...extra, allDay, start: allDay ? s.toString().slice(0, 10) : start.toISOString(), end: endStr });
     };
     if (single || !ev.isRecurring()) { push(ev.startDate, ev.endDate); continue; }
     // Vorgezogene Einzeltermine: Ihr ursprünglicher Platz in der Serie kann nach dem angezeigten Zeitraum liegen
@@ -225,7 +229,9 @@ function expandAll(ics, from, to, meta, single = false) {
       if (!own.length && at + durMs + 86400_000 < from.getTime()) continue;
       const det = ev.getOccurrenceDetails(next);
       if (String(det.item.component.getFirstPropertyValue('status') || '').toUpperCase() === 'CANCELLED' && det.item !== ev) continue;
-      push(det.startDate, det.endDate, { occurrence: next.toString(), title: det.item.summary || base.title, location: det.item.location || base.location });
+      // Geänderte Einzeltermine haben eigene Angaben – auch dann, wenn dort etwas geleert wurde
+      const own1 = det.item === ev ? {} : { title: det.item.summary || base.title, location: det.item.location || '', description: det.item.description || '', reminder: currentReminder(det.item.component) };
+      push(det.startDate, det.endDate, { ...own1, occurrence: next.toString() });
     }
   }
   return out;
@@ -297,6 +303,7 @@ export function buildIcs(ev, uid) {
 
 export async function createEvent(userId, calId, ev) {
   const uid = ev.uid || `${crypto.randomUUID()}@mailbutsmart`;
+  if (!ev.ics) formRange(ev); // ungültige Angaben gar nicht erst speichern
   const ics = ev.ics || buildIcs(ev, uid);
   if (calId === 'local') {
     db.prepare('INSERT INTO local_events (user_id, uid, ics) VALUES (?, ?, ?)').run(userId, uid, ics);
@@ -355,9 +362,14 @@ function setText(v, name, value) {
   if (value === '' || value == null) v.removeAllProperties(name);
   else v.updatePropertyWithValue(name, String(value));
 }
+// Minuten vor dem Beginn. Erinnerungen mit festem Zeitpunkt (TRIGGER;VALUE=DATE-TIME, z. B. als Platzhalter von Apple)
+// sind keine Dauer – sie werden übergangen und bleiben unverändert im Termin stehen.
 function currentReminder(v) {
-  const t = v.getFirstSubcomponent('valarm')?.getFirstPropertyValue('trigger');
-  return t && typeof t.toSeconds === 'function' ? Math.round(-t.toSeconds() / 60) : null;
+  for (const a of v.getAllSubcomponents('valarm')) {
+    const t = a.getFirstPropertyValue('trigger');
+    if (t instanceof ICAL.Duration) return Math.round(-t.toSeconds() / 60);
+  }
+  return null;
 }
 function setReminder(v, reminder, title) {
   if (reminder === undefined) return;
@@ -413,12 +425,47 @@ function searchOccurrence(event, occurrence) {
 }
 const findOccurrence = (event, occurrence) => limited(() => searchOccurrence(event, occurrence));
 
+// Alle Zeitangaben, die sich auf Vorkommen beziehen (EXDATE, RDATE, RECURRENCE-ID), mit fn umrechnen
+function convertInstances(parsed, fn) {
+  for (const name of ['exdate', 'rdate']) {
+    for (const old of parsed.master.getAllProperties(name)) {
+      const vals = old.getValues();
+      if (!vals.every((t) => t instanceof ICAL.Time)) continue; // RDATE mit Zeitspannen
+      parsed.master.removeProperty(old);
+      for (const t of vals.map(fn)) {
+        const p = new ICAL.Property(name);
+        p.resetType(t.isDate ? 'date' : 'date-time');
+        p.setValue(t);
+        if (isZoned(t)) p.setParameter('tzid', t.zone.tzid);
+        parsed.master.addProperty(p);
+      }
+    }
+  }
+  for (const ex of parsed.exceptions) setTime(ex, 'recurrence-id', fn(ex.getFirstPropertyValue('recurrence-id')));
+}
+
+// Serienende (UNTIL) an die neue Lage der Serie anpassen, sonst fällt der letzte Termin weg
+function convertUntil(master, fn) {
+  const r = master.getFirstPropertyValue('rrule');
+  if (!r?.until) return;
+  r.until = fn(r.until);
+  master.updatePropertyWithValue('rrule', r);
+}
+const toUtc = (t) => (isZoned(t) ? t.convertToZone(ICAL.Timezone.utcTimezone) : t);
+function shiftUntil(master, oldStart, newStart, sec) {
+  convertUntil(master, (u) => {
+    if (u.isDate) return shifted(u, dayDiff(oldStart, newStart) * 86400);
+    // In der Zeitzone der Serie verschieben, damit die Zeitumstellung nichts verfälscht
+    return toUtc(shifted(isZoned(oldStart) ? u.convertToZone(oldStart.zone) : u, sec));
+  });
+}
+
 // Alle Zeitangaben, die sich auf Vorkommen beziehen, um sec verschieben (wenn die Serie verschoben wird)
 function shiftInstances(parsed, sec) {
   if (!sec) return;
   for (const name of ['exdate', 'rdate']) {
     for (const p of parsed.master.getAllProperties(name)) {
-      const vals = p.getValues().map((t) => (t && typeof t.clone === 'function' ? shifted(t, sec) : t));
+      const vals = p.getValues().map((t) => (t instanceof ICAL.Time ? shifted(t, sec) : t));
       p.setValues(vals);
     }
   }
@@ -431,8 +478,9 @@ function shiftInstances(parsed, sec) {
 // Wird eine Serie auf andere Tage verschoben, die Tagesregeln (BYDAY, BYMONTHDAY, BYMONTH) mitziehen –
 // sonst passt z. B. „jeden Dienstag“ nicht mehr zum neuen Beginn am Mittwoch.
 const WEEKDAYS = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+const dayDiff = (a, b) => Math.round((Date.UTC(b.year, b.month - 1, b.day) - Date.UTC(a.year, a.month - 1, a.day)) / 86400_000);
 function shiftRuleDays(master, oldStart, newStart) {
-  const days = Math.round((Date.UTC(newStart.year, newStart.month - 1, newStart.day) - Date.UTC(oldStart.year, oldStart.month - 1, oldStart.day)) / 86400_000);
+  const days = dayDiff(oldStart, newStart);
   const r = master.getFirstPropertyValue('rrule');
   if (!days || !r?.parts) return;
   const parts = { ...r.parts };
@@ -470,7 +518,14 @@ function applyRepeat(parsed, ev) {
   master.updatePropertyWithValue('rrule', r);
 }
 
+// Ohne start/end bleibt die Zeit, wie sie ist (die Oberfläche schickt nur, was geändert wurde)
 function patchSeries(parsed, ev, occurrence) {
+  if (ev.start !== undefined) patchSeriesTimes(parsed, ev, occurrence);
+  applyRepeat(parsed, ev);
+  applyFields(parsed.master, ev);
+}
+
+function patchSeriesTimes(parsed, ev, occurrence) {
   const { master, event } = parsed;
   const { start, end } = formRange(ev);
   if (!event.isRecurring()) {
@@ -486,19 +541,23 @@ function patchSeries(parsed, ev, occurrence) {
       const delta = wallSec(ns) - wallSec(occ);
       const s = shifted(oldStart, delta);
       setTimes(master, s, shifted(s, dur));
+      shiftUntil(master, oldStart, s, delta);
       shiftRuleDays(master, oldStart, s);
       shiftInstances(parsed, delta);
     } else {
       // Wechsel ganztägig ⇄ mit Uhrzeit: Serienbeginn behalten, Uhrzeit aus dem Formular
-      const base = isZoned(oldStart) ? oldStart.convertToZone(berlin()) : oldStart;
-      const s = ev.allDay
-        ? ICAL.Time.fromData({ year: base.year, month: base.month, day: base.day, isDate: true })
-        : ICAL.Time.fromData({ year: base.year, month: base.month, day: base.day, hour: start.hour, minute: start.minute, second: 0, isDate: false }, berlin());
+      const convert = (t) => {
+        const { year, month, day } = !t.isDate && (isZoned(t) || t.zone === ICAL.Timezone.utcTimezone) ? t.convertToZone(berlin()) : t;
+        return ev.allDay ? ICAL.Time.fromData({ year, month, day, isDate: true })
+          : ICAL.Time.fromData({ year, month, day, hour: start.hour, minute: start.minute, second: 0, isDate: false }, berlin());
+      };
+      const s = convert(oldStart);
       setTimes(master, s, shifted(s, dur));
+      // Gelöschte und geänderte Einzeltermine mit umrechnen, sonst tauchen sie wieder auf bzw. verlieren ihre Änderung
+      convertInstances(parsed, convert);
+      convertUntil(master, (u) => toUtc(convert(u)));
     }
   }
-  applyRepeat(parsed, ev);
-  applyFields(master, ev);
 }
 
 function patchOccurrence(parsed, ev, occurrence) {
@@ -506,14 +565,20 @@ function patchOccurrence(parsed, ev, occurrence) {
   if (!event.isRecurring()) return patchSeries(parsed, ev);
   const occ = findOccurrence(event, occurrence);
   let ex = parsed.exceptions.find((x) => x.getFirstPropertyValue('recurrence-id').compare(occ) === 0);
+  const known = !!ex;
   if (!ex) {
     ex = new ICAL.Component(JSON.parse(JSON.stringify(master.toJSON())));
     for (const n of ['rrule', 'rdate', 'exdate', 'exrule', 'recurrence-id']) ex.removeAllProperties(n);
     setTime(ex, 'recurrence-id', occ);
     vcal.addSubcomponent(ex);
   }
-  const { start, end } = formRange(ev);
-  setTimes(ex, start, end);
+  if (ev.start !== undefined) {
+    const { start, end } = formRange(ev);
+    setTimes(ex, start, end);
+  } else if (!known) {
+    const d = event.getOccurrenceDetails(occ);
+    setTimes(ex, d.startDate, d.endDate);
+  }
   applyFields(ex, ev);
 }
 

@@ -8,12 +8,14 @@ const FOLDER_ICON = { '\\Inbox': 'inbox', '\\Sent': 'send', '\\Drafts': 'draft',
 // zusätzlich zur Bereinigung auf dem Server und unabhängig davon, wie die Adresse in der Mail geschrieben ist
 const mailCsp = (msg) => (msg.imagesShown ? '' : `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${location.origin} data:; style-src 'unsafe-inline'; font-src data:">`);
 
+const PAGE = 50; // Seitengröße des Servers (listMessages)
+
 export class MailView {
   constructor() {
     this.folders = {};      // accountId -> Ordnerliste
     this.collapsed = new Set(JSON.parse(localStorage.getItem('mbs.collapsed') || '[]'));
     this.accountId = null; this.folder = null;
-    this.messages = []; this.total = 0; this.page = 0; this.loading = false;
+    this.messages = []; this.total = 0; this.loading = false;
     this.selected = new Set(); this.anchor = null; this.current = null;
     this.query = ''; this.filter = '';
     this.compose = null;
@@ -184,27 +186,42 @@ export class MailView {
   async loadList(reset, { keep = false } = {}) {
     if (!this.accountId) return;
     const token = (this.listToken = Symbol());
-    if (reset) { this.page = 0; if (!keep) { this.messages = []; this.msgsEl.replaceChildren(h('div', { class: 'loading-row' }, h('span', { class: 'spinner' }))); } }
+    this.moreError = false;
+    if (reset && !keep) { this.messages = []; this.msgsEl.replaceChildren(h('div', { class: 'loading-row' }, h('span', { class: 'spinner' }))); }
     this.loading = true;
     try {
-      const pages = keep ? Math.max(1, this.page + 1) : 1;
-      let msgs = [], total = 0;
-      for (let p = keep ? 0 : this.page; p < (keep ? pages : this.page + 1); p++) {
+      // Nachladen setzt dort an, wo die Liste aufhört. Seitengrenzen verschieben sich, wenn Mails dazukommen oder
+      // gelöscht werden – darum nach UID abgleichen und weitergehen, bis etwas Neues dabei ist.
+      const known = new Set(reset ? [] : this.messages.map((m) => m.uid));
+      let msgs = [], total = 0, end = false;
+      const load = async (p) => {
         const r = await get(`/api/accounts/${this.accountId}/messages?${q({ folder: this.folder, page: p, search: this.query, filter: this.filter })}`);
-        msgs = msgs.concat(r.messages); total = r.total;
+        for (const m of r.messages) if (!known.has(m.uid)) { known.add(m.uid); msgs.push(m); }
+        total = r.total; end = !r.messages.length;
+      };
+      if (reset) {
+        const pages = keep ? Math.max(1, Math.ceil(this.messages.length / PAGE)) : 1;
+        for (let p = 0; p < pages; p++) await load(p);
+      } else {
+        for (let p = Math.floor(this.messages.length / PAGE); !msgs.length && !end && token === this.listToken; p++) await load(p);
       }
       if (token !== this.listToken) return;
-      this.messages = reset && !keep ? msgs : keep ? msgs : this.messages.concat(msgs);
-      this.total = total;
+      this.messages = reset ? msgs : this.messages.concat(msgs);
+      this.total = end ? this.messages.length : total;
       this.renderList();
     } catch (e) {
-      if (token === this.listToken) this.msgsEl.replaceChildren(h('div', { class: 'list-empty' }, icon('alert'), h('div', {}, e.message)));
+      if (token !== this.listToken) return;
+      if (reset && !this.messages.length) this.msgsEl.replaceChildren(h('div', { class: 'list-empty' }, icon('alert'), h('div', {}, e.message)));
+      else { // Was schon da ist, bleibt stehen
+        fail(e);
+        if (!reset) { this.moreError = true; this.renderList(); }
+      }
     } finally { if (token === this.listToken) this.loading = false; }
   }
 
   loadMore() {
-    if (this.loading || this.messages.length >= this.total) return;
-    this.page++; this.loadList(false);
+    if (this.loading || this.moreError || this.messages.length >= this.total) return;
+    this.loadList(false);
   }
 
   async refresh() {
@@ -250,7 +267,9 @@ export class MailView {
         h('button', { class: 'icon-btn', title: 'Löschen', onclick: (e) => { e.stopPropagation(); this.deleteMsgs([m.uid]); } }, icon('trash', 'sm'))));
       frag.push(row);
     }
-    if (this.messages.length < this.total) frag.push(h('div', { class: 'loadmore' }, h('span', { class: 'spinner' })));
+    if (this.messages.length < this.total) frag.push(h('div', { class: 'loadmore' }, this.moreError
+      ? h('button', { class: 'btn', onclick: () => { this.moreError = false; this.renderList(); this.loadMore(); } }, 'Weitere laden')
+      : h('span', { class: 'spinner' })));
     this.msgsEl.replaceChildren(...frag);
     this.listPane.classList.toggle('multi', this.selected.size > 1);
   }
