@@ -371,7 +371,11 @@ export class MailView {
   async importInvite(e, msg) {
     const cals = await get('/api/calendars').catch(() => [{ id: 'local', name: 'Mein Kalender' }]);
     const doImport = async (calendarId) => {
-      try { const r = await post('/api/calendar/import', { accountId: msg.accountId, folder: msg.folder, uid: msg.uid, calendarId }); toast(`Termin „${r.title || 'Termin'}“ übernommen`); }
+      try { const r = await post('/api/calendar/import', { accountId: msg.accountId, folder: msg.folder, uid: msg.uid, calendarId }); const t = r.count > 1 ? `${r.count} Termine` : `Termin „${r.title || 'Ohne Titel'}“`;
+        if (r.count > 1) toast(`${t} übernommen`);
+        else if (r.action === 'unknown') toast(`${t} wurde abgesagt, steht aber nicht in deinem Kalender`, 'info');
+        else toast(`${t} ${{ updated: 'aktualisiert', cancelled: 'wurde abgesagt und entfernt' }[r.action] || 'übernommen'}`);
+      }
       catch (err) { fail(err); }
     };
     const usable = cals.filter((c) => !c.error);
@@ -542,10 +546,11 @@ export class MailView {
   openComposer(opts) {
     this.closeCompose(true);
     this.el.classList.add('show-read');
-    this.compose = openCompose({
+    const ctl = openCompose({
       ...opts, container: this.readPane, folders: this.folders,
-      onClose: (sent) => { this.compose = null; if (sent) { this.loadFolders(this.accountId).then(() => this.renderNav()); if (['\\Sent', '\\Drafts'].includes(this.folderList().find((f) => f.path === this.folder)?.special)) this.loadList(true, { keep: true }); } },
+      onClose: (sent) => { if (this.compose === ctl) this.compose = null; if (sent) { this.loadFolders(this.accountId).then(() => this.renderNav()); if (['\\Sent', '\\Drafts'].includes(this.folderList().find((f) => f.path === this.folder)?.special)) this.loadList(true, { keep: true }); } },
     });
+    this.compose = ctl;
   }
   closeCompose(silent) { if (this.compose && !this.compose.popped) { this.compose.close(silent); this.compose = null; } }
 

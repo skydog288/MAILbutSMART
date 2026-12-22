@@ -133,17 +133,23 @@ function registerTimezones(comp) {
   }
 }
 
+// Obergrenze beim Durchzählen einer Serie ab ihrem Beginn – täglich reicht das für über 130 Jahre
+const MAX_OCCURRENCES = 50_000;
+
 function expand(ics, from, to, meta) {
   const out = [];
   let comp;
   try { comp = new ICAL.Component(ICAL.parse(ics)); } catch { return out; }
   registerTimezones(comp);
   const vevents = comp.getAllSubcomponents('vevent');
-  const masters = vevents.filter((v) => !v.hasProperty('recurrence-id'));
-  const exceptions = vevents.filter((v) => v.hasProperty('recurrence-id'));
+  let masters = vevents.filter((v) => !v.hasProperty('recurrence-id'));
+  let exceptions = vevents.filter((v) => v.hasProperty('recurrence-id'));
+  // Einladung nur zu einem einzelnen Termin einer Serie: Die Serie selbst fehlt, der Termin steht für sich
+  if (!masters.length) { masters = exceptions; exceptions = []; }
   for (const v of masters) {
     const ev = new ICAL.Event(v);
-    for (const ex of exceptions) if (ex.getFirstPropertyValue('uid') === ev.uid) ev.relateException(ex);
+    const own = exceptions.filter((ex) => ex.getFirstPropertyValue('uid') === ev.uid);
+    for (const ex of own) ev.relateException(ex);
     const allDay = ev.startDate?.isDate || false;
     const base = {
       ...meta, uid: ev.uid, title: ev.summary || '(Ohne Titel)', location: ev.location || '', description: ev.description || '',
@@ -161,12 +167,22 @@ function expand(ics, from, to, meta) {
       out.push({ ...base, ...extra, start: allDay ? s.toString().slice(0, 10) : start.toISOString(), end: endStr });
     };
     if (!ev.isRecurring()) { push(ev.startDate, ev.endDate); continue; }
+    // Vorgezogene Einzeltermine: Ihr ursprünglicher Platz in der Serie kann nach dem angezeigten Zeitraum liegen
+    let last = to.getTime();
+    for (const ex of own) {
+      const x = new ICAL.Event(ex);
+      if (x.startDate.toJSDate() <= to && x.endDate.toJSDate() >= from) last = Math.max(last, x.recurrenceId.toJSDate().getTime());
+    }
+    const durMs = ev.endDate.toJSDate() - ev.startDate.toJSDate();
     const it = ev.iterator();
     let next, n = 0;
-    while ((next = it.next()) && n++ < 1000) {
-      if (next.toJSDate() > to) break;
+    while ((next = it.next()) && n++ < MAX_OCCURRENCES) {
+      const at = next.toJSDate().getTime();
+      if (at > last) break;
+      // Lange zurückliegende Vorkommen schnell überspringen (ein Tag Reserve für Zeitumstellungen)
+      if (!own.length && at + durMs + 86400_000 < from.getTime()) continue;
       const det = ev.getOccurrenceDetails(next);
-      if (det.endDate.toJSDate() < from) continue;
+      if (String(det.item.component.getFirstPropertyValue('status') || '').toUpperCase() === 'CANCELLED' && det.item !== ev) continue;
       push(det.startDate, det.endDate, { occurrence: next.toString(), title: det.item.summary || base.title, location: det.item.location || base.location });
     }
   }
@@ -202,7 +218,18 @@ function wall(s) { return s.replace(/[-:]/g, '').slice(0, 15).padEnd(15, '0'); }
 function dateOnly(s) { return s.slice(0, 10).replace(/-/g, ''); }
 function esc(s) { return String(s || '').replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/,/g, '\\,').replace(/;/g, '\\;'); }
 function stamp() { return new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, ''); }
-function fold(line) { const out = []; while (line.length > 74) { out.push(line.slice(0, 74)); line = ' ' + line.slice(74); } out.push(line); return out.join('\r\n'); }
+// Zeilen auf höchstens 75 Bytes umbrechen (RFC 5545) – nur zwischen ganzen Zeichen, sonst gehen Emojis kaputt
+function fold(line) {
+  const out = [];
+  let cur = '', bytes = 0;
+  for (const ch of line) {
+    const n = Buffer.byteLength(ch);
+    if (bytes + n > 75) { out.push(cur); cur = ' '; bytes = 1; }
+    cur += ch; bytes += n;
+  }
+  out.push(cur);
+  return out.join('\r\n');
+}
 
 export function buildIcs(ev, uid) {
   const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//ITbutSMART//MAILbutSMART//DE', 'CALSCALE:GREGORIAN'];
@@ -335,7 +362,7 @@ function findOccurrence(event, occurrence) {
   if (!occurrence) throw fail('Das Vorkommen der Serie fehlt.');
   const it = event.iterator();
   let next, n = 0;
-  while ((next = it.next()) && n++ < 50000) {
+  while ((next = it.next()) && n++ < MAX_OCCURRENCES) {
     const s = next.toString();
     if (s === occurrence) return next;
     if (s.slice(0, 10) > String(occurrence).slice(0, 10) && n > 1) break;
@@ -476,12 +503,15 @@ async function loadObject(userId, id) {
   const objs = await dav.client.fetchCalendarObjects({ calendar, objectUrls: [url], urlFilter: () => true });
   const obj = objs.find((o) => o.data);
   if (!obj) throw fail('Termin nicht gefunden – bitte neu laden.', 404);
+  return davObject(dav, calId, url, etag, obj.data);
+}
+function davObject(dav, calId, url, etag, data) {
   const check = (r, what) => {
     if (r && r.ok === false) throw fail(r.status === 412 ? 'Der Termin wurde zwischenzeitlich geändert – bitte neu laden.' : `${what} fehlgeschlagen (${r.status})`, r.status === 412 ? 409 : 502);
   };
   return {
-    calId, ics: obj.data,
-    save: async (ics) => check(await dav.client.updateCalendarObject({ calendarObject: { url, etag, data: ics } }), 'Speichern'),
+    calId, ics: data,
+    save: async (next) => check(await dav.client.updateCalendarObject({ calendarObject: { url, etag, data: next } }), 'Speichern'),
     remove: async () => check(await dav.client.deleteCalendarObject({ calendarObject: { url, etag } }), 'Löschen'),
   };
 }
@@ -520,11 +550,97 @@ export async function deleteEvent(userId, id, { scope, occurrence } = {}) {
   await obj.remove();
 }
 
-// Termin aus .ics-Anhang übernehmen
+// Vorhandenen Termin über seine UID finden – in allen Kalendern des Benutzers, denn eine Absage nennt keinen Kalender
+// strict: Fehler eines CalDAV-Servers melden (Absage) statt dort nicht weiterzusuchen (neuer Termin)
+async function findByUid(userId, uid, strict) {
+  const row = db.prepare('SELECT id FROM local_events WHERE user_id = ? AND uid = ? ORDER BY id').get(userId, uid);
+  if (row) return loadObject(userId, `local:${row.id}`);
+  const filters = [{ 'comp-filter': { _attributes: { name: 'VCALENDAR' }, 'comp-filter': { _attributes: { name: 'VEVENT' },
+    'prop-filter': { _attributes: { name: 'UID' }, 'text-match': { _attributes: { collation: 'i;octet' }, _text: uid } } } } }];
+  for (const src of db.prepare('SELECT * FROM caldav WHERE user_id = ?').all(userId)) {
+    let dav;
+    try { dav = await davFor(src); } catch (e) { if (strict) throw e; console.warn('[caldav]', e.message); continue; }
+    for (const calendar of dav.calendars) {
+      let objs;
+      try { objs = await dav.client.fetchCalendarObjects({ calendar, filters, urlFilter: () => true }); } catch (e) {
+        if (strict) throw fail(`Der Kalender „${src.name}“ konnte nicht durchsucht werden: ${e.message}`, 502);
+        console.warn('[caldav]', e.message); continue;
+      }
+      // text-match sucht Teilzeichenketten und manche Server filtern gar nicht → UID selbst vergleichen
+      const o = objs.find((x) => { try { return x.data && parseObject(x.data).uid === uid; } catch { return false; } });
+      if (o) return davObject(dav, `dav:${src.id}:${b64(calendar.url)}`, o.url, o.etag, o.data);
+    }
+  }
+  return null;
+}
+
+const recurId = (v) => v.getFirstPropertyValue('recurrence-id');
+const sameTime = (a, b) => (a.isDate || b.isDate ? a.toString().slice(0, 10) === b.toString().slice(0, 10) : a.compare(b) === 0);
+
+// Termin aus .ics-Anhang übernehmen. Einladungen werden über ihre UID zugeordnet (iTIP, RFC 5546):
+// Eine Aktualisierung ändert den vorhandenen Termin, eine Absage entfernt ihn.
+// Ergebnis: { action: 'created' | 'updated' | 'cancelled' | 'unknown', title }
 export async function importIcs(userId, calId, icsText) {
-  const comp = new ICAL.Component(ICAL.parse(icsText));
+  let comp;
+  try { comp = new ICAL.Component(ICAL.parse(icsText)); } catch { throw fail('Der Termin in dieser Nachricht ist beschädigt.', 422); }
+  registerTimezones(comp);
+  const method = String(comp.getFirstPropertyValue('method') || '').toUpperCase();
+  if (['REPLY', 'COUNTER', 'REFRESH', 'DECLINECOUNTER'].includes(method)) throw fail('Diese Nachricht ist eine Rückmeldung zu einer Einladung und enthält keinen neuen Termin.');
   comp.removeAllProperties('method');
-  const uid = comp.getFirstSubcomponent('vevent')?.getFirstPropertyValue('uid') || `${crypto.randomUUID()}@mailbutsmart`;
-  await createEvent(userId, calId, { uid, ics: comp.toString() });
-  return { uid, title: comp.getFirstSubcomponent('vevent')?.getFirstPropertyValue('summary') || '' };
+  // Jeder Termin (UID) wird ein eigenes Objekt, Serie und geänderte Einzeltermine bleiben zusammen
+  const groups = new Map();
+  for (const v of comp.getAllSubcomponents('vevent')) {
+    let uid = v.getFirstPropertyValue('uid');
+    if (!uid) { uid = `${crypto.randomUUID()}@mailbutsmart`; v.updatePropertyWithValue('uid', uid); }
+    groups.set(uid, [...(groups.get(uid) || []), v]);
+  }
+  if (!groups.size) throw fail('Kein Termin in dieser Nachricht gefunden.');
+  const base = comp.toJSON();
+  let result;
+  for (const [uid, vevents] of groups) {
+    const jcal = [base[0], base[1], base[2].filter(([name]) => name !== 'vevent')];
+    const next = new ICAL.Component(JSON.parse(JSON.stringify(jcal)));
+    for (const v of vevents) next.addSubcomponent(new ICAL.Component(JSON.parse(JSON.stringify(v.toJSON()))));
+    const action = await importOne(userId, calId, uid, next, method);
+    result ||= { action, uid, title: vevents[0].getFirstPropertyValue('summary') || '' };
+  }
+  return { ...result, count: groups.size };
+}
+
+async function importOne(userId, calId, uid, next, method) {
+  const incoming = next.getAllSubcomponents('vevent');
+  const cancelled = (v) => method === 'CANCEL' || String(v.getFirstPropertyValue('status') || '').toUpperCase() === 'CANCELLED';
+  const whole = incoming.find((v) => !recurId(v));
+  const old = await findByUid(userId, uid, cancelled(whole || incoming[0]));
+  if (!old) {
+    if (cancelled(whole || incoming[0])) return 'unknown'; // Absage für einen Termin, der nie übernommen wurde
+    await createEvent(userId, calId, { uid, ics: next.toString() });
+    return 'created';
+  }
+  if (whole && cancelled(whole)) { await old.remove(); return 'cancelled'; }
+
+  const parsed = parseObject(old.ics);
+  if (whole) {
+    // Neue Fassung ersetzt die alte. Eigene Erinnerungen behalten, wenn die Einladung keine mitbringt
+    if (!whole.getFirstSubcomponent('valarm')) {
+      for (const a of parsed.master.getAllSubcomponents('valarm')) whole.addSubcomponent(new ICAL.Component(JSON.parse(JSON.stringify(a.toJSON()))));
+    }
+    await old.save(next.toString());
+    return 'updated';
+  }
+  // Nur einzelne Termine der Serie geändert oder abgesagt
+  const { vcal } = parsed;
+  for (const v of incoming) {
+    for (const ex of vcal.getAllSubcomponents('vevent')) if (recurId(ex) && sameTime(recurId(ex), recurId(v))) vcal.removeSubcomponent(ex);
+    // Eine Absage bleibt als Ausnahme mit STATUS:CANCELLED stehen, expand() blendet sie aus
+    if (cancelled(v)) v.updatePropertyWithValue('status', 'CANCELLED');
+    vcal.addSubcomponent(new ICAL.Component(JSON.parse(JSON.stringify(v.toJSON()))));
+  }
+  for (const tz of next.getAllSubcomponents('vtimezone')) {
+    const id = tz.getFirstPropertyValue('tzid');
+    if (!vcal.getAllSubcomponents('vtimezone').some((x) => x.getFirstPropertyValue('tzid') === id)) vcal.addSubcomponent(tz);
+  }
+  if (vcal.getAllSubcomponents('vevent').every((v) => recurId(v) && cancelled(v))) await old.remove(); // nichts mehr übrig
+  else await old.save(vcal.toString());
+  return incoming.every(cancelled) ? 'cancelled' : 'updated';
 }

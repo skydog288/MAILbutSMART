@@ -11,19 +11,19 @@ function parseAddress(raw) {
 }
 
 // Empfängerfeld mit "Pillen" und Vorschlägen
-function recipientField(initial = []) {
+function recipientField(initial = [], onChange = () => {}) {
   let list = [...initial];
   const box = h('div', { class: 'rcpts' });
   const input = h('input', { type: 'text', autocomplete: 'off', spellcheck: 'false' });
   let sug = null, sugIdx = 0, sugItems = [], t;
   const render = () => {
     box.replaceChildren(...list.map((r, i) => h('span', { class: `pill ${isEmail(r.address) ? '' : 'invalid'}`, title: r.address },
-      r.name || r.address, h('button', { type: 'button', title: 'Entfernen', onclick: () => { list.splice(i, 1); render(); input.focus(); } }, icon('x', 'sm')))), input);
+      r.name || r.address, h('button', { type: 'button', title: 'Entfernen', onclick: () => { list.splice(i, 1); onChange(); render(); input.focus(); } }, icon('x', 'sm')))), input);
     if (sug) box.append(sug);
   };
   const commit = (txt = input.value) => {
     const parts = txt.split(/[;,\n]+/).map((s) => s.trim()).filter(Boolean);
-    for (const p of parts) { const a = parseAddress(p); if (a.address && !list.some((x) => x.address.toLowerCase() === a.address.toLowerCase())) list.push(a); }
+    for (const p of parts) { const a = parseAddress(p); if (a.address && !list.some((x) => x.address.toLowerCase() === a.address.toLowerCase())) { list.push(a); onChange(); } }
     input.value = ''; hideSug(); render(); input.focus();
   };
   const hideSug = () => { sug?.remove(); sug = null; };
@@ -37,7 +37,7 @@ function recipientField(initial = []) {
     sug = h('div', { class: 'suggest' }, sugItems.map((s, i) => h('div', { class: i === 0 ? 'on' : '', onmousedown: (e) => { e.preventDefault(); pick(s); } }, h('span', {}, s.name || s.address), s.name ? h('span', { class: 'a' }, s.address) : null)));
     box.append(sug);
   };
-  const pick = (s) => { if (!list.some((x) => x.address.toLowerCase() === s.address.toLowerCase())) list.push({ name: s.name, address: s.address }); input.value = ''; hideSug(); render(); input.focus(); };
+  const pick = (s) => { if (!list.some((x) => x.address.toLowerCase() === s.address.toLowerCase())) { list.push({ name: s.name, address: s.address }); onChange(); } input.value = ''; hideSug(); render(); input.focus(); };
   input.addEventListener('input', () => { if (/[;,]$/.test(input.value)) return commit(); clearTimeout(t); t = setTimeout(showSug, 180); });
   input.addEventListener('keydown', (e) => {
     if (sug && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
@@ -45,7 +45,7 @@ function recipientField(initial = []) {
       [...sug.children].forEach((c, i) => c.classList.toggle('on', i === sugIdx));
     } else if (e.key === 'Enter' || e.key === 'Tab') {
       if (sug) { e.preventDefault(); pick(sugItems[sugIdx]); } else if (input.value.trim()) { e.preventDefault(); commit(); }
-    } else if (e.key === 'Backspace' && !input.value && list.length) { list.pop(); render(); }
+    } else if (e.key === 'Backspace' && !input.value && list.length) { list.pop(); onChange(); render(); }
     else if (e.key === 'Escape' && sug) { e.stopPropagation(); hideSug(); }
   });
   input.addEventListener('blur', () => setTimeout(() => { if (input.value.trim()) commit(); hideSug(); }, 150));
@@ -74,7 +74,7 @@ function quoteHeader(msg) {
 
 export function openCompose({ mode = 'new', accountId, msg, to = [], container, folders, files: initialFiles = [], onClose }) {
   const ctl = { popped: false };
-  let dirty = false, closed = false, draftOf = null;
+  let dirty = false, closed = false, closing = false, sending = false, draftOf = null;
   // Verweis auf die Originalnachricht – immer mit ihrem Postfach, denn „Von“ kann beim Verfassen gewechselt werden
   const msgRef = msg ? { accountId: msg.accountId ?? accountId, folder: msg.folder, uid: msg.uid } : undefined;
   if (mode === 'draft') draftOf = msgRef;
@@ -100,7 +100,8 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
   } else if (msg && mode === 'draft') {
     toInit = msg.to; ccInit = msg.cc; bccInit = msg.bcc || []; subj = msg.subject;
   }
-  const toF = recipientField(toInit), ccF = recipientField(ccInit), bccF = recipientField(bccInit);
+  const changed = () => { dirty = true; };
+  const toF = recipientField(toInit, changed), ccF = recipientField(ccInit, changed), bccF = recipientField(bccInit, changed);
   const ccRow = h('div', { class: `cf ${ccInit.length ? '' : 'hidden'}` }, h('span', { class: 'lbl' }, 'Cc'), ccF.el);
   const bccRow = h('div', { class: `cf ${bccInit.length ? '' : 'hidden'}` }, h('span', { class: 'lbl' }, 'Bcc'), bccF.el);
   const subject = h('input', { class: 'plain', placeholder: 'Betreff hinzufügen', value: subj });
@@ -227,22 +228,30 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
     const tooBig = attProblem();
     if (tooBig) { toast(tooBig, 'error'); return; }
     sendBtn.disabled = true; sendBtn.replaceChildren(h('span', { class: 'spinner' }), 'Wird gesendet …');
+    sending = true;
     try {
+      await saving; // läuft noch eine Entwurfs-Sicherung, erst deren neuen Entwurf kennen – sonst bliebe er übrig
+      data.draftOf = draftOf;
       await api(`/api/accounts/${fromSel.value}/send`, { method: 'POST', form: formData(data) });
       toast('Nachricht gesendet');
-      dirty = false; close(true, true);
-    } catch (e) { fail(e); sendBtn.disabled = false; sendBtn.replaceChildren(icon('send'), 'Senden'); }
+      dirty = false; close(true);
+    } catch (e) { sending = false; fail(e); sendBtn.disabled = false; sendBtn.replaceChildren(icon('send'), 'Senden'); }
   }
-  async function saveDraft(quiet) {
+  // Sicherungen laufen nacheinander, damit jede den Entwurf der vorigen ersetzt. Liefert, ob es geklappt hat.
+  let saving = Promise.resolve(true);
+  function saveDraft(quiet) { saving = saving.then(() => storeDraft(quiet)); return saving; }
+  async function storeDraft(quiet) {
+    const data = collect();
+    dirty = false; // was ab jetzt getippt wird, gehört zur nächsten Sicherung
     try {
-      const r = await api(`/api/accounts/${fromSel.value}/draft`, { method: 'POST', form: formData(collect()) });
+      const r = await api(`/api/accounts/${fromSel.value}/draft`, { method: 'POST', form: formData(data) });
       if (r?.uid) draftOf = { accountId: r.accountId, folder: r.folder, uid: r.uid }; else draftOf = null;
-      dirty = false;
       if (!quiet) toast('Entwurf gespeichert');
-    } catch (e) { if (!quiet) fail(e); }
+      return true;
+    } catch (e) { dirty = true; if (!quiet) fail(e); return false; }
   }
   // Automatisch alle 90 Sekunden als Entwurf sichern
-  const autosave = setInterval(() => { if (dirty && !closed && (editor.innerText.trim().length > 20 || subject.value)) saveDraft(true); }, 90_000);
+  const autosave = setInterval(() => { if (dirty && !closing && !sending && (editor.innerText.trim().length > 20 || subject.value)) saveDraft(true); }, 90_000);
 
   async function discard() {
     if (dirty || draftOf) {
@@ -251,21 +260,32 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
           foot: [h('button', { class: 'btn', onclick: () => { d.close(); res(false); } }, 'Abbrechen'), h('button', { class: 'btn danger solid', onclick: () => { d.close(); res(true); } }, 'Verwerfen')] });
       });
       if (!ok) return;
+      await saving;
       if (draftOf) await api(`/api/accounts/${draftOf.accountId}/messages/delete`, { method: 'POST', body: { folder: draftOf.folder, uids: [draftOf.uid], permanent: true } }).catch(() => {});
     }
-    dirty = false; close(true, !!draftOf);
+    dirty = false; close(!!draftOf);
   }
 
-  function close(silent, changed) {
-    if (closed) return;
-    if (silent !== true || dirty) {
-      // Beim Wegklicken nichts verlieren: still als Entwurf sichern
-      if (dirty) { saveDraft(true).then(() => toast('Als Entwurf gespeichert', 'info')); changed = true; }
+  // changed: Ordnerliste danach auffrischen (gesendet, verworfen oder als Entwurf gesichert)
+  async function close(changed = false) {
+    if (closed || closing) return;
+    [toF, ccF, bccF].forEach((f) => f.get()); // noch nicht bestätigte Eingaben übernehmen
+    closing = true;
+    root.remove();
+    // Beim Wegklicken nichts verlieren: als Entwurf sichern. Klappt das nicht, kommt das Fenster zurück.
+    if (dirty) {
+      if (!await saveDraft(true)) {
+        closing = false; ctl.popped = true;
+        root.classList.add('popout'); document.body.append(root);
+        toast('Der Entwurf konnte nicht gespeichert werden – das Fenster bleibt offen.', 'error');
+        return;
+      }
+      toast('Als Entwurf gespeichert', 'info'); changed = true;
     }
     closed = true; clearInterval(autosave); document.removeEventListener('keydown', onKey);
-    root.remove(); onClose?.(changed);
+    onClose?.(changed);
   }
-  ctl.close = (silent) => close(silent);
+  ctl.close = () => close();
 
   const onKey = (e) => {
     if (!root.isConnected || document.querySelector('.overlay')) return;
@@ -292,8 +312,8 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
       h('button', { class: 'btn ghost', onclick: () => fileInput.click() }, icon('clip'), 'Anfügen'),
       h('button', { class: 'btn ghost', onclick: () => saveDraft() }, icon('draft'), 'Entwurf'),
       h('button', { class: 'btn ghost', onclick: (e) => menu(e, [
-        { label: `${priority === 'high' ? '✓ ' : ''}Wichtigkeit: hoch`, icon: 'alert', fn: () => { priority = priority === 'high' ? 'normal' : 'high'; toast(priority === 'high' ? 'Wichtigkeit: hoch' : 'Wichtigkeit: normal', 'info'); } },
-        { label: `${readReceipt ? '✓ ' : ''}Lesebestätigung anfordern`, icon: 'check', fn: () => { readReceipt = !readReceipt; toast(readReceipt ? 'Lesebestätigung wird angefordert' : 'Keine Lesebestätigung', 'info'); } },
+        { label: `${priority === 'high' ? '✓ ' : ''}Wichtigkeit: hoch`, icon: 'alert', fn: () => { dirty = true; priority = priority === 'high' ? 'normal' : 'high'; toast(priority === 'high' ? 'Wichtigkeit: hoch' : 'Wichtigkeit: normal', 'info'); } },
+        { label: `${readReceipt ? '✓ ' : ''}Lesebestätigung anfordern`, icon: 'check', fn: () => { dirty = true; readReceipt = !readReceipt; toast(readReceipt ? 'Lesebestätigung wird angefordert' : 'Keine Lesebestätigung', 'info'); } },
       ]) }, icon('sliders'), 'Optionen'),
       h('span', { class: 'spacer' }), popBtn,
       h('button', { class: 'icon-btn', title: 'Verwerfen', onclick: discard }, icon('trash')),

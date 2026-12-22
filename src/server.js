@@ -533,6 +533,15 @@ function accountInput(b) {
   if (!a.email || !a.imap_host || !a.smtp_host) throw bad('E-Mail-Adresse, IMAP- und SMTP-Server sind Pflicht.');
   return a;
 }
+// Das gespeicherte Passwort geht nur an den Server, für den es eingegeben wurde. Sonst könnte jemand mit einer
+// übernommenen Sitzung einen eigenen Server eintragen und das Passwort dort mitlesen.
+const SERVER_FIELDS = ['imap_host', 'imap_port', 'imap_secure', 'smtp_host', 'smtp_port', 'smtp_secure'];
+function storedPassword(old, a) {
+  if (SERVER_FIELDS.some((k) => String(a[k]).toLowerCase() !== String(old[k]).toLowerCase())) {
+    throw bad('Die Server-Einstellungen haben sich geändert – bitte das Passwort des Postfachs neu eingeben.');
+  }
+  return decrypt(old.password_enc);
+}
 async function testAccount(a, password, userId) {
   await netguard.checkForUser(a.imap_host, userId, 'Der IMAP-Server');
   await netguard.checkForUser(a.smtp_host, userId, 'Der SMTP-Server');
@@ -544,7 +553,7 @@ app.get('/api/accounts', auth, (req, res) => res.json(db.prepare('SELECT * FROM 
 app.post('/api/accounts/test', auth, wrap(async (req, res) => {
   const a = accountInput(req.body);
   let pw = req.body.password;
-  if (!pw && req.body.id) pw = decrypt(imap.getAccount(req.body.id, req.user.id).password_enc);
+  if (!pw && req.body.id) pw = storedPassword(imap.getAccount(req.body.id, req.user.id), a);
   await testAccount(a, pw, req.user.id);
   res.json({ ok: true });
 }));
@@ -568,7 +577,7 @@ app.put('/api/accounts/:id', auth, wrap(async (req, res) => {
     if (!b.email) return res.json(publicAccount(db.prepare('SELECT * FROM accounts WHERE id = ?').get(old.id)));
   }
   const a = accountInput({ ...old, ...b, imap_secure: b.imap_secure ?? !!old.imap_secure, smtp_secure: b.smtp_secure ?? !!old.smtp_secure });
-  const pw = b.password || decrypt(old.password_enc);
+  const pw = b.password || storedPassword(old, a);
   const connChanged = ['imap_host', 'imap_port', 'imap_secure', 'smtp_host', 'smtp_port', 'smtp_secure', 'username'].some((k) => String(a[k]) !== String(old[k])) || !!b.password;
   if (connChanged && !b.skipTest) await testAccount(a, pw, req.user.id);
   else if (connChanged) { await netguard.checkForUser(a.imap_host, req.user.id, 'Der IMAP-Server'); await netguard.checkForUser(a.smtp_host, req.user.id, 'Der SMTP-Server'); }
@@ -758,14 +767,14 @@ app.get('/api/events', auth, (req, res) => {
   res.flushHeaders();
   const accounts = db.prepare('SELECT * FROM accounts WHERE user_id = ?').all(req.user.id);
   const ids = new Set(accounts.map((a) => a.id));
-  accounts.forEach((a) => imap.startWatcher(a));
+  const releases = accounts.map((a) => imap.startWatcher(a));
   const st = { res, token: req.token, userId: req.user.id };
   streams.add(st);
   const onMail = (e) => { if (ids.has(e.accountId)) res.write(`event: mail\ndata: ${JSON.stringify(e)}\n\n`); };
   imap.events.on('mail', onMail);
   // Regelmäßig prüfen, ob die Sitzung noch gilt (abgelaufen, anderswo beendet, Benutzer gelöscht …)
   const ping = setInterval(() => { if (isAlive(req.token)) res.write(': ping\n\n'); else closeStreams((x) => x === st); }, Number(process.env.SSE_PING_MS || 25000));
-  res.on('close', () => { streams.delete(st); clearInterval(ping); imap.events.off('mail', onMail); accounts.forEach((a) => imap.releaseWatcher(a.id)); });
+  res.on('close', () => { streams.delete(st); clearInterval(ping); imap.events.off('mail', onMail); releases.forEach((release) => release()); });
 });
 
 // Health-Check für Docker: prüft Datenbank und Schreibrechte auf /data. Beim Herunterfahren 503.
