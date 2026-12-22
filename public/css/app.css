@@ -342,6 +342,15 @@ table.users th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
 /* ---------- Toasts ---------- */
 .toasts { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 300; display: grid; gap: 8px; justify-items: center; }
 .toast { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-radius: 10px; background: var(--panel-3); border: 1px solid var(--line-2); box-shadow: var(--shadow); animation: up .18s ease-out; max-width: 90vw; }
+/* Termin-Erinnerungen */
+.reminders { position: fixed; right: 22px; bottom: 22px; z-index: 140; display: grid; gap: 10px; width: min(340px, calc(100vw - 28px)); max-height: 70vh; overflow: auto; }
+.reminder { display: flex; gap: 12px; padding: 14px; border-radius: 12px; background: var(--panel-3); border: 1px solid var(--line-2); border-left: 4px solid var(--orange); box-shadow: var(--shadow); animation: up .18s ease-out; }
+.reminder > svg { color: var(--orange); flex: none; }
+.reminder .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.reminder .title { border: 0; padding: 0; background: none; color: var(--text); font: inherit; font-weight: 600; text-align: left; cursor: pointer; }
+.reminder .row { margin-top: 10px; flex-wrap: wrap; }
+.auth.relogin { position: fixed; inset: 0; z-index: 400; background-color: var(--bg); }
+.cal-errors .banner { margin: 10px 14px 0; }
 .toast.error { border-color: rgba(242, 109, 109, .6); }
 .toast.error svg { color: var(--danger); }
 .toast.ok svg { color: var(--ok); }

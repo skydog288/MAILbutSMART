@@ -1,5 +1,5 @@
 // MAILbutSMART – Einstellungen
-import { get, post, put, del, h, icon, state, toast, fail, dialog, confirmBox, richToolbar, shrinkImage, cleanHtml, localISO, esc, once } from './util.js';
+import { get, post, put, del, h, icon, state, toast, fail, dialog, confirmBox, richToolbar, shrinkImage, cleanHtml, localISO, esc, once, discardBox } from './util.js';
 
 const PRESETS = {
   hetzner: { label: 'Hetzner Webhosting (konsoleH)', imap_host: 'mail.your-server.de', imap_port: 993, imap_secure: true, smtp_host: 'mail.your-server.de', smtp_port: 587, smtp_secure: false },
@@ -13,6 +13,8 @@ const CALDAV_PRESETS = {
 };
 
 let dlg = null;
+let dirty = null; // Seite mit ungespeicherten Änderungen? (Signaturen, Abwesenheit)
+const mayLeave = async () => !dirty?.() || await discardBox();
 const fill = (el, ...kids) => el.replaceChildren(...kids.flat().filter((k) => k != null && k !== false));
 window.addEventListener('mbs:open-settings', (e) => openSettings(e.detail));
 
@@ -24,14 +26,15 @@ export function openSettings(tab = 'general', opts = {}) {
     ...(state.me.isAdmin ? [['users', 'Benutzer', 'users'], ['limits', 'Anhänge', 'clip'], ['ldap', 'LDAP / AD', 'server'], ['audit', 'Protokoll', 'shield']] : []),
   ];
   const section = h('section');
-  const navBtns = tabs.map(([k, l, ic]) => h('button', { 'data-k': k, onclick: () => show(k) }, icon(ic), l));
+  const navBtns = tabs.map(([k, l, ic]) => h('button', { 'data-k': k, onclick: async () => { if (await mayLeave()) show(k); } }, icon(ic), l));
   const show = (k, o = {}) => {
+    dirty = null;
     navBtns.forEach((b) => b.classList.toggle('active', b.dataset.k === k));
     section.replaceChildren(h('div', { class: 'loading-row' }, h('span', { class: 'spinner' })));
     Promise.resolve(PAGES[k](section, o)).catch(fail);
   };
   const version = state.me.version ? h('div', { class: 'small muted', style: { padding: '12px 10px 0' } }, `Version ${state.me.version}`) : null;
-  dlg = dialog({ title: 'Einstellungen', wide: true, body: h('div', { class: 'settings' }, h('nav', {}, navBtns, version), section), onClose: () => { dlg = null; } });
+  dlg = dialog({ title: 'Einstellungen', wide: true, dirty: () => !!dirty?.(), body: h('div', { class: 'settings' }, h('nav', {}, navBtns, version), section), onClose: () => { dlg = null; dirty = null; } });
   show(tab, opts);
 }
 
@@ -64,7 +67,7 @@ const PAGES = {
         h('label', { class: 'field' }, 'Nachrichten als gelesen markieren', markRead),
         h('label', { class: 'check' }, autoAdvance, 'Nach dem Löschen automatisch die nächste Nachricht öffnen'),
         h('label', { class: 'check' }, loadImages, 'Externe Bilder in E-Mails immer laden (nicht empfohlen – ermöglicht Tracking)'),
-        h('label', { class: 'check' }, notify, 'Desktop-Benachrichtigung bei neuen E-Mails'),
+        h('label', { class: 'check' }, notify, 'Desktop-Benachrichtigung bei neuen E-Mails und Termin-Erinnerungen'),
         h('div', {}, h('button', { class: 'btn primary', onclick: save }, 'Speichern')),
         h('div', { class: 'card small muted', style: { marginTop: '10px' } }, h('b', { style: { color: 'var(--text)' } }, 'Tastenkürzel: '),
           'Strg+N Neue E-Mail · Strg+R Antworten · Strg+Umschalt+R Allen antworten · Strg+F Weiterleiten · Entf Löschen · Strg+Q gelesen · Strg+U ungelesen · ↑/↓ blättern · Strg+Enter Senden · Strg+S Entwurf speichern')));
@@ -99,9 +102,12 @@ const PAGES = {
       document.execCommand('insertHTML', false, `<img src="${url}" alt="Logo" style="max-width:220px;height:auto">`);
     } });
     const assign = h('div', { class: 'stack' });
-    const select = (s) => { current = s; name.value = s?.name || ''; editor.innerHTML = s ? cleanHtml(s.html) : ''; renderList(); renderAssign(); };
-    const renderList = () => listEl.replaceChildren(...state.signatures.map((s) => h('button', { class: `btn ${current?.id === s.id ? 'primary' : ''}`, style: { justifyContent: 'flex-start' }, onclick: () => select(s) }, icon('sign', 'sm'), s.name)),
+    const now = () => name.value + editor.innerHTML;
+    let saved = now();
+    const select = (s) => { current = s; name.value = s?.name || ''; editor.innerHTML = s ? cleanHtml(s.html) : ''; saved = now(); renderList(); renderAssign(); };
+    const renderList = () => listEl.replaceChildren(...state.signatures.map((s) => h('button', { class: `btn ${current?.id === s.id ? 'primary' : ''}`, style: { justifyContent: 'flex-start' }, onclick: async () => { if (current?.id !== s.id && await mayLeave()) select(s); } }, icon('sign', 'sm'), s.name)),
       h('button', { class: 'btn ghost', onclick: async () => {
+        if (!await mayLeave()) return;
         const r = await post('/api/signatures', { name: `Signatur ${state.signatures.length + 1}`, html: '' });
         await refreshState(); select(state.signatures.find((s) => s.id === r.id));
         name.focus(); name.select();
@@ -143,6 +149,7 @@ const PAGES = {
     fill(sec, ...head('Signaturen', 'Lege beliebig viele Signaturen an und bestimme, welche pro Postfach automatisch eingefügt wird.'),
       h('div', { style: { display: 'grid', gridTemplateColumns: '200px 1fr', gap: '18px', alignItems: 'start' } }, listEl, h('div', {}, editorArea)), assign);
     select(current);
+    if (editor.isConnected) dirty = () => editor.isConnected && !!current && now() !== saved;
     if (!current) editorArea.style.display = 'none';
     const obs = new MutationObserver(() => { editorArea.style.display = current ? '' : 'none'; });
     obs.observe(listEl, { childList: true });
@@ -178,6 +185,9 @@ const PAGES = {
           await refreshState(); load();
         } catch (e) { fail(e); }
       };
+      const now = () => JSON.stringify([enabled.checked, useRange.checked, start.value, end.value, subject.value, editor.innerHTML]);
+      const saved = now();
+      dirty = () => editor.isConnected && now() !== saved;
       body.replaceChildren(
         h('div', { class: 'card' }, h('div', { class: 'card-row' }, h('label', { class: 'check grow', style: { fontWeight: 600 } }, enabled, 'Automatische Antworten senden'), status)),
         h('label', { class: 'check' }, useRange, 'Nur in diesem Zeitraum senden'), rangeBox,
@@ -186,7 +196,8 @@ const PAGES = {
         h('div', {}, h('button', { class: 'btn primary', onclick: save }, 'Speichern')),
         h('div', { class: 'card small muted' }, icon('info', 'sm'), ' Jeder Absender erhält höchstens alle 4 Tage eine Antwort. Newsletter, Mailinglisten, „noreply“-Adressen und andere automatische Mails werden nicht beantwortet. MAILbutSMART prüft alle 2 Minuten auf neue Nachrichten – der Container muss dafür laufen.'));
     };
-    accSel.onchange = load;
+    let shown = accSel.value;
+    accSel.onchange = async () => { if (!await mayLeave()) { accSel.value = shown; return; } shown = accSel.value; load(); };
     fill(sec, ...head('Abwesenheitsnotiz', 'Automatische Antwort, z. B. im Urlaub. Funktioniert mit jedem Anbieter, auch mit Hetzner.'),
       h('div', { class: 'stack', style: { maxWidth: '680px' } }, h('label', { class: 'field' }, 'Postfach', accSel), body));
     load();

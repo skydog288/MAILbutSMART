@@ -74,6 +74,7 @@ function quoteHeader(msg) {
 
 // Offene Verfassen-Fenster, z. B. um sie vor dem Abmelden zu sichern. Liefert false, wenn das bei einem nicht geklappt hat.
 const openWindows = new Set();
+export const hasOpenDrafts = () => openWindows.size > 0;
 export async function saveOpenDrafts() {
   for (const c of [...openWindows]) await c.close();
   return openWindows.size === 0;

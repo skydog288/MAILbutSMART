@@ -400,6 +400,7 @@ export class MailView {
         if (r.count > 1) toast(`${t} übernommen`);
         else if (r.action === 'unknown') toast(`${t} wurde abgesagt, steht aber nicht in deinem Kalender`, 'info');
         else toast(`${t} ${{ updated: 'aktualisiert', cancelled: 'wurde abgesagt und entfernt' }[r.action] || 'übernommen'}`);
+        window.dispatchEvent(new Event('mbs:calendars-changed'));
       }
       catch (err) { fail(err); }
     };

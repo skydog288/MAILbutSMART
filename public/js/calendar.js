@@ -26,6 +26,7 @@ export class CalendarView {
     this.titleEl = h('h2');
     this.segBtns = [['day', 'Tag'], ['workweek', 'Arbeitswoche'], ['week', 'Woche'], ['month', 'Monat']].map(([k, l]) => h('button', { onclick: () => this.setMode(k), 'data-k': k }, l));
     this.bodyEl = h('div', { class: 'week' });
+    this.errEl = h('div', { class: 'cal-errors' });
     this.miniDate = new Date(this.date);
     this.el = h('div', { class: 'cal' },
       h('aside', { class: 'cal-side' },
@@ -39,6 +40,7 @@ export class CalendarView {
           this.titleEl, h('span', { class: 'spacer' }),
           h('button', { class: 'icon-btn', title: 'Aktualisieren', onclick: () => this.load(true) }, icon('refresh')),
           h('div', { class: 'seg' }, this.segBtns)),
+        this.errEl,
         this.bodyEl));
     document.addEventListener('keydown', (e) => {
       if (!this.el.isConnected || document.querySelector('.overlay') || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable) return;
@@ -109,11 +111,14 @@ export class CalendarView {
     const token = (this.tok = Symbol());
     this.render(); // sofort Raster zeigen
     try {
-      const ev = await get(`/api/calendar/events?from=${from.toISOString()}&to=${to.toISOString()}`);
+      const ev = await get(`/api/calendar/events?from=${from.toISOString()}&to=${to.toISOString()}&detail=1`);
       if (token !== this.tok) return;
-      this.events = ev; this.render();
-    } catch (e) { fail(e); }
+      this.events = ev.events; this.render();
+      this.errEl.replaceChildren(...ev.errors.map((x) => h('div', { class: 'banner' }, icon('alert'), `Termine aus „${x.name}“ fehlen gerade: ${x.error}`)));
+    } catch (e) { if (token === this.tok) fail(e); }
   }
+
+  changed() { this.load(); window.dispatchEvent(new Event('mbs:events-changed')); }
 
   visibleEvents() { return this.events.filter((e) => !this.hidden.has(e.calendarId)); }
 
@@ -183,11 +188,14 @@ export class CalendarView {
       }
       grid.append(col); this.dayCols.push({ d, col });
     }
-    const body = h('div', { class: 'week-body' }, grid);
+    // Beim Aktualisieren und Blättern an der Stelle bleiben, zu der man gescrollt hat
+    const body = h('div', { class: 'week-body', onscroll: () => { if (body.isConnected) this.scrollPos = body.scrollTop; } }, grid);
+    const pos = this.scrollPos ?? 7 * HOUR - 10;
     this.bodyEl.className = 'week';
     this.bodyEl.replaceChildren(head, allday, body);
     this.placeNow();
-    requestAnimationFrame(() => { body.scrollTop = 7 * HOUR - 10; });
+    body.scrollTop = pos;
+    requestAnimationFrame(() => { if (body.isConnected && body.scrollTop !== pos && this.scrollPos !== body.scrollTop) body.scrollTop = pos; });
   }
 
   placeNow() {
@@ -253,6 +261,12 @@ export class CalendarView {
       // Aus einem ganztägigen wird ein Termin mit Uhrzeit: 0–0 Uhr wäre kein gültiger Zeitraum
       if (!f.allDay.checked && endVal() <= startVal()) { f.st.value = '09:00'; f.et.value = '10:00'; f.ed.value = f.sd.value; dur = endVal() - startVal(); }
     });
+    // Neue ganztägige Termine ohne Erinnerung – „15 Minuten vorher“ wäre 23:45 Uhr am Vorabend
+    if (isNew) {
+      f.reminder.addEventListener('change', () => { f.reminder.dataset.touched = 1; });
+      const preset = () => { if (!f.reminder.dataset.touched) f.reminder.value = f.allDay.checked ? '' : '15'; };
+      f.allDay.addEventListener('change', preset); preset();
+    }
     // Ende mitziehen, wenn Beginn verschoben wird
     let dur = e0 - s0;
     const startVal = () => new Date(`${f.sd.value}T${f.st.value || '00:00'}`);
@@ -294,7 +308,7 @@ export class CalendarView {
       try {
         if (isNew) await post('/api/calendar/events', data);
         else await post('/api/calendar/events/update', { ...data, id: ev.id, occurrence: ev.occurrence, scope });
-        d.close(); toast(isNew ? 'Termin angelegt' : 'Termin gespeichert'); this.load();
+        d.close(); toast(isNew ? 'Termin angelegt' : 'Termin gespeichert'); this.changed();
       } catch (e) { err.textContent = e.message; }
     });
     const remove = once(async () => {
@@ -304,9 +318,12 @@ export class CalendarView {
           { value: 'occurrence', label: 'Nur diesen Termin', danger: true }, { value: 'series', label: 'Die ganze Serie', danger: true }], { title: 'Serientermin löschen' });
         if (!scope) return;
       } else if (!await confirmBox(`Termin „${ev.title}“ löschen?`, { ok: 'Löschen', danger: true })) return;
-      try { await post('/api/calendar/events/delete', { id: ev.id, occurrence: ev.occurrence, scope }); d.close(); toast(scope === 'occurrence' ? 'Termin aus der Serie gelöscht' : 'Termin gelöscht'); this.load(); } catch (e) { fail(e); }
+      try { await post('/api/calendar/events/delete', { id: ev.id, occurrence: ev.occurrence, scope }); d.close(); toast(scope === 'occurrence' ? 'Termin aus der Serie gelöscht' : 'Termin gelöscht'); this.changed(); } catch (e) { fail(e); }
     });
+    const values = () => JSON.stringify(Object.values(f).map((x) => (x.type === 'checkbox' ? x.checked : x.value)));
+    const values0 = values();
     const d = dialog({
+      dirty: () => values() !== values0,
       title: isNew ? 'Neuer Termin' : 'Termin bearbeiten',
       body: h('div', { class: 'dialog-body stack' },
         f.title,
@@ -318,7 +335,7 @@ export class CalendarView {
         h('div', { class: 'grid2' }, h('label', { class: 'field' }, 'Wiederholung', f.repeat), h('label', { class: 'field' }, 'Erinnerung', f.reminder)),
         h('label', { class: 'field' }, 'Beschreibung', f.description), err),
       foot: [!isNew ? h('button', { class: 'btn danger', onclick: remove, style: { marginRight: 'auto' } }, icon('trash', 'sm'), 'Löschen') : null,
-        h('button', { class: 'btn', onclick: () => d.close() }, 'Abbrechen'), h('button', { class: 'btn primary', onclick: save }, 'Speichern')],
+        h('button', { class: 'btn', onclick: () => d.tryClose() }, 'Abbrechen'), h('button', { class: 'btn primary', onclick: save }, 'Speichern')],
     });
     d.el.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) save(); });
     setTimeout(() => f.title.focus(), 40);
