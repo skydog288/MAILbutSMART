@@ -1,8 +1,9 @@
 // MAILbutSMART – Start, Anmeldung, App-Rahmen
-import { api, get, post, h, $, icon, logo, avatar, menu, state, toast, fail, themeToggle } from './util.js';
+import { api, get, post, h, $, icon, logo, avatar, menu, state, toast, fail, themeToggle, notify } from './util.js';
 import { MailView } from './mail.js';
 import { CalendarView } from './calendar.js';
-import { saveOpenDrafts } from './compose.js';
+import { startReminders } from './reminders.js';
+import { saveOpenDrafts, hasOpenDrafts } from './compose.js';
 import { openSettings } from './settings.js';
 
 const root = document.getElementById('root');
@@ -67,9 +68,10 @@ async function renderTotpSetup() {
 }
 
 // ---------- Anmeldung ----------
-function renderLogin() {
+// Felder und Ablauf (mit Bestätigungscode) – für die Anmeldeseite und für die erneute Anmeldung nach Ablauf der Sitzung
+function loginForm({ username = '', done }) {
   const err = h('div', { class: 'err' });
-  const user = h('input', { class: 'input', autocomplete: 'username', autofocus: true });
+  const user = h('input', { class: 'input', autocomplete: 'username', autofocus: true, value: username, readonly: !!username });
   const pass = h('input', { class: 'input', type: 'password', autocomplete: 'current-password' });
   const code = h('input', { class: 'input', inputmode: 'numeric', autocomplete: 'one-time-code', placeholder: '123 456', maxlength: 8 });
   const codeRow = h('label', { class: 'field hidden' }, 'Bestätigungscode aus der Authenticator-App', code);
@@ -79,18 +81,39 @@ function renderLogin() {
     try {
       const r = await post('/api/login', { username: user.value, password: pass.value, totp: codeRow.classList.contains('hidden') ? undefined : code.value });
       if (r.needTotp) { codeRow.classList.remove('hidden'); code.focus(); btn.disabled = false; return; }
-      // Bei Pflicht-2FA ohne Einrichtung führt der Neustart direkt zur Einrichtung
-      location.reload();
+      await done(r);
     } catch (e2) { err.textContent = e2.message; btn.disabled = false; }
   };
-  root.replaceChildren(h('div', { class: 'auth' }, themeToggle('auth-theme'), h('form', { class: 'auth-card stack', onsubmit: submit },
-    logo(), h('h2', {}, 'Melde dich an, um fortzufahren'),
-    h('label', { class: 'field' }, state.ldap ? 'Benutzername (Windows-Anmeldung oder lokales Konto)' : 'Benutzername', user),
-    h('label', { class: 'field' }, 'Passwort', pass),
-    codeRow, err, btn,
-    h('div', { class: 'auth-foot' }, 'ITbutSMART · Lösungen statt Meetings'))));
-  setTimeout(() => user.focus(), 50);
+  setTimeout(() => (username ? pass : user).focus(), 50);
+  return { submit, fields: [h('label', { class: 'field' }, state.ldap ? 'Benutzername (Windows-Anmeldung oder lokales Konto)' : 'Benutzername', user),
+    h('label', { class: 'field' }, 'Passwort', pass), codeRow, err, btn] };
 }
+function renderLogin() {
+  // Bei Pflicht-2FA ohne Einrichtung führt der Neustart direkt zur Einrichtung
+  const { submit, fields } = loginForm({ done: () => location.reload() });
+  root.replaceChildren(h('div', { class: 'auth' }, themeToggle('auth-theme'), h('form', { class: 'auth-card stack', onsubmit: submit },
+    logo(), h('h2', {}, 'Melde dich an, um fortzufahren'), ...fields,
+    h('div', { class: 'auth-foot' }, 'ITbutSMART · Lösungen statt Meetings'))));
+}
+
+// Sitzung abgelaufen, während etwas Ungesichertes offen ist: Anmeldung über die Seite legen (blickdicht, denn abgemeldet
+// ist abgemeldet) und danach weiterarbeiten. Liefert false, wenn nichts offen ist – dann wird einfach neu geladen.
+let relogin = null;
+state.onExpired = () => {
+  if (relogin) return relogin;
+  if (!hasOpenDrafts() && !document.querySelector('.overlay')) return false;
+  relogin = new Promise((resolve) => {
+    const { submit, fields } = loginForm({ username: state.me.username, done: async (r) => {
+      if (r.mustSetupTotp) return location.reload();
+      ov.remove(); relogin = null; resolve(true);
+    } });
+    const ov = h('div', { class: 'auth relogin', onkeydown: (e) => e.stopPropagation() }, h('form', { class: 'auth-card stack', onsubmit: submit },
+      logo(), h('h2', {}, 'Deine Sitzung ist abgelaufen'), h('div', { class: 'small muted' }, 'Melde dich wieder an. Was du gerade geschrieben hast, bleibt erhalten.'), ...fields,
+      h('button', { type: 'button', class: 'btn ghost', style: { justifyContent: 'center' }, onclick: () => location.reload() }, 'Verwerfen und zur Anmeldeseite')));
+    document.body.append(ov);
+  });
+  return relogin;
+};
 
 // ---------- App ----------
 let current = null;
@@ -145,6 +168,7 @@ async function startApp() {
   show(location.pathname.startsWith('/kalender') ? 'calendar' : 'mail');
   if (!state.accounts.length) { setTimeout(() => { toast('Willkommen! Richte jetzt dein erstes Postfach ein.', 'info'); openSettings('accounts', { addAccount: true }); }, 300); }
   connectEvents();
+  startReminders(() => show('calendar'));
 
   window.addEventListener('mbs:accounts-changed', async () => { await reloadAccounts(); views.mail?.reloadNav(); });
   window.addEventListener('mbs:open-calendar', () => show('calendar'));
@@ -172,10 +196,8 @@ function notifyNewMail(d) {
   const acc = state.accounts.find((a) => a.id === d.accountId);
   const n = d.count - d.prev;
   const text = `${n === 1 ? 'Neue E-Mail' : `${n} neue E-Mails`} in ${acc?.name || 'Posteingang'}`;
-  if (document.hidden && state.me.settings.desktopNotify && 'Notification' in window && Notification.permission === 'granted') {
-    const note = new Notification('MAILbutSMART', { body: text, icon: '/favicon.svg', tag: `mbs-${d.accountId}` });
-    note.onclick = () => { window.focus(); note.close(); };
-  } else if (!document.hidden) toast(text, 'info');
+  if (document.hidden) notify('MAILbutSMART', text, `mbs-${d.accountId}`);
+  else toast(text, 'info');
   updateTitle();
 }
 

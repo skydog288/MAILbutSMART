@@ -250,6 +250,9 @@ test('Ordnername mit Trennzeichen des Servers wird abgewiesen', { skip }, async 
   const r = await user.post(`/api/accounts/${account.id}/folders`, { parent: '', name: 'Firma e.V.' });
   assert.equal(r.status, 400);
   assert.match(r.json.error, /kein „\.“/);
+  for (const name of ['a/b', 'a*', '100%']) {
+    assert.equal((await user.put(`/api/accounts/${account.id}/folders`, { path: 'INBOX', name })).status, 400, `Umbenennen in „${name}“`);
+  }
   assert.equal(ok(await user.get(`/api/accounts/${account.id}/folders`)).length, before);
 });
 

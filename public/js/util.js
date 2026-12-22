@@ -9,7 +9,11 @@ export async function api(path, opts = {}) {
   const r = await fetch(path, o);
   let data = null;
   try { data = await r.json(); } catch { /* leer */ }
-  if (r.status === 401 && !/^\/api\/(login|me)(\/|$)/.test(path)) { location.reload(); throw new Error('Sitzung abgelaufen'); }
+  if (r.status === 401 && !/^\/api\/(login|me)(\/|$)/.test(path)) {
+    // Ist etwas Ungesichertes offen, meldet man sich an Ort und Stelle neu an – danach geht es mit der Anfrage weiter
+    if (!opts.again && await state.onExpired?.()) return api(path, { ...opts, again: true });
+    location.reload(); throw new Error('Sitzung abgelaufen');
+  }
   if (r.status === 403 && data?.code === 'totp_setup_required') { location.reload(); throw new Error(data.error); }
   if (!r.ok) throw new Error(data?.error || `Fehler ${r.status}`);
   return data;
@@ -180,6 +184,14 @@ export function toast(msg, type = 'ok', action) {
   box.append(t);
   setTimeout(() => t.remove(), type === 'error' ? 7000 : action ? 6000 : 3200);
 }
+// Desktop-Benachrichtigung, wenn eingeschaltet und erlaubt. Chrome auf Android wirft beim Aufruf einen Fehler.
+export function notify(title, body, tag, onclick) {
+  if (!state.me?.settings.desktopNotify || !('Notification' in window) || Notification.permission !== 'granted') return;
+  try {
+    const n = new Notification(title, { body, icon: '/favicon.svg', tag });
+    n.onclick = () => { window.focus(); n.close(); onclick?.(); };
+  } catch { /* nicht unterstützt */ }
+}
 export const fail = (e) => toast(e.message || String(e), 'error');
 
 // ---------- Menüs ----------
@@ -209,7 +221,8 @@ export function menu(anchorOrEvent, items) {
 }
 
 // ---------- Dialoge ----------
-export function dialog({ title, body, foot, wide = false, onClose }) {
+// dirty: liefert true, wenn etwas geändert wurde – dann fragen Esc, X, Klick daneben und tryClose() vor dem Verwerfen nach
+export function dialog({ title, body, foot, wide = false, onClose, dirty }) {
   const ov = h('div', { class: 'overlay' });
   let closed = false;
   const close = () => {
@@ -217,18 +230,20 @@ export function dialog({ title, body, foot, wide = false, onClose }) {
     ov.remove(); document.removeEventListener('keydown', onKey);
     try { onClose?.(); } catch (e) { console.error(e); }
   };
-  const onKey = (e) => { if (e.key === 'Escape' && !document.querySelector('.menu') && [...document.querySelectorAll('.overlay')].pop() === ov) { e.stopImmediatePropagation(); close(); } };
+  const tryClose = once(async () => { if (!closed && (!dirty?.() || await discardBox())) close(); });
+  const onKey = (e) => { if (e.key === 'Escape' && !document.querySelector('.menu') && [...document.querySelectorAll('.overlay')].pop() === ov) { e.stopImmediatePropagation(); tryClose(); } };
   document.addEventListener('keydown', onKey);
   const d = h('div', { class: `dialog ${wide ? 'wide' : ''}` },
-    h('div', { class: 'dialog-head' }, h('h3', {}, title), h('button', { type: 'button', class: 'icon-btn close-x', onclick: (e) => { e.stopPropagation(); close(); }, title: 'Schließen (Esc)' }, icon('x'))),
+    h('div', { class: 'dialog-head' }, h('h3', {}, title), h('button', { type: 'button', class: 'icon-btn close-x', onclick: (e) => { e.stopPropagation(); tryClose(); }, title: 'Schließen (Esc)' }, icon('x'))),
     body, foot ? h('div', { class: 'dialog-foot' }, foot) : null);
   ov.append(d);
   let downOnOverlay = false;
   ov.addEventListener('mousedown', (e) => { downOnOverlay = e.target === ov; });
-  ov.addEventListener('click', (e) => { if (e.target === ov && downOnOverlay) close(); downOnOverlay = false; });
+  ov.addEventListener('click', (e) => { if (e.target === ov && downOnOverlay) tryClose(); downOnOverlay = false; });
   document.body.append(ov);
-  return { close, el: d, get open() { return !closed; } };
+  return { close, tryClose, el: d, get open() { return !closed; } };
 }
+export const discardBox = () => confirmBox('Die Änderungen sind noch nicht gespeichert. Trotzdem verwerfen?', { ok: 'Verwerfen', danger: true, title: 'Nicht gespeichert' });
 export function confirmBox(text, { ok = 'OK', danger = false, title = 'Bitte bestätigen' } = {}) {
   return new Promise((resolve) => {
     let done = false;
@@ -321,7 +336,7 @@ export function fileToDataUrl(file) {
 export async function shrinkImage(file, maxW = 600) {
   if (!/^image\/(png|jpe?g|webp)$/.test(file.type)) return fileToDataUrl(file);
   const url = await fileToDataUrl(file);
-  const img = await new Promise((r) => { const i = new Image(); i.onload = () => r(i); i.src = url; });
+  const img = await new Promise((r, no) => { const i = new Image(); i.onload = () => r(i); i.onerror = () => no(new Error('Das Bild ist beschädigt und lässt sich nicht einfügen.')); i.src = url; });
   if (img.width <= maxW) return url;
   const c = document.createElement('canvas');
   c.width = maxW; c.height = Math.round(img.height * maxW / img.width);

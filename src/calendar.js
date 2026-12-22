@@ -46,14 +46,23 @@ export async function guardDav(url, userId) {
 // (Principal, Kalender-Home) – wird vor dem Senden erneut geprüft. Sonst könnte ein fremder Server per
 // Weiterleitung auf 127.0.0.1 oder ins interne Netz zeigen. Weiterleitungen folgen wir darum selbst.
 const MAX_REDIRECTS = 5;
+const DAV_TIMEOUT_MS = Number(process.env.CALDAV_TIMEOUT_MS) || 30_000; // sonst hinge der Kalender an einem Server, der nicht antwortet
 export function guardedFetch(userId) {
   return async (input, init = {}) => {
     let url = new URL(typeof input === 'string' || input instanceof URL ? String(input) : input.url);
     let opts = { ...init };
+    opts.signal ??= AbortSignal.timeout(DAV_TIMEOUT_MS);
     const follow = (opts.redirect ?? 'follow') === 'follow';
     for (let hop = 0; ; hop++) {
       await guardDav(url.href, userId);
-      const res = await fetch(url, { ...opts, redirect: 'manual' });
+      let res;
+      try { res = await fetch(url, { ...opts, redirect: 'manual' }); } catch (e) {
+        throw e.name === 'TimeoutError' ? fail('Der CalDAV-Server antwortet nicht.', 502) : fail(`Der CalDAV-Server ist nicht erreichbar (${e.cause?.code || e.message}).`, 502);
+      }
+      // tsdav behandelt eine abgelehnte Abfrage wie einen leeren Kalender – Termine würden ohne Hinweis fehlen
+      if (opts.method === 'REPORT' && res.status >= 400) {
+        throw fail([401, 403].includes(res.status) ? 'Der CalDAV-Server lehnt die Anmeldung ab – bitte die Verbindung in den Einstellungen neu einrichten.' : `Der CalDAV-Server meldet Fehler ${res.status}.`, 502);
+      }
       const location = res.headers.get('location');
       if (!follow || ![301, 302, 303, 307, 308].includes(res.status) || !location) return res;
       if (hop >= MAX_REDIRECTS) throw Object.assign(new Error('Der CalDAV-Server leitet zu oft weiter.'), { status: 502 });
@@ -75,7 +84,7 @@ export function guardedFetch(userId) {
 export async function davLogin(url, username, password, userId) {
   const client = new DAVClient({ serverUrl: url, credentials: { username, password }, authMethod: 'Basic', defaultAccountType: 'caldav', fetch: guardedFetch(userId) });
   try { await client.login(); } catch (e) {
-    if (e.status === 400) throw e; // gesperrtes Ziel (auch nach einer Weiterleitung)
+    if (e.status) throw e; // gesperrtes Ziel (auch nach einer Weiterleitung), keine Antwort
     const err = new Error(/401|unauth/i.test(String(e?.message)) ? 'CalDAV-Anmeldung fehlgeschlagen – Zugangsdaten prüfen.' : `CalDAV-Server nicht erreichbar: ${e.message}`);
     err.status = 502; throw err;
   }
@@ -147,7 +156,9 @@ function limited(fn) {
   try { return limitScript.runInContext(limitContext, { timeout: RULE_TIMEOUT_MS }); } finally { limitContext.run = null; }
 }
 const recurs = (ics) => /^(RRULE|RDATE)/im.test(ics);
-const brokenRules = new Set(); // Prüfsummen von Terminen mit defekter Regel – damit sie nur einmal Zeit kosten
+// Prüfsummen von Terminen mit defekter Regel → Zeitpunkt, damit sie nicht jedes Mal Zeit kosten. Nach einer Stunde
+// ein neuer Versuch: Unter hoher Last kann auch eine gültige Regel die Zeitgrenze reißen.
+const brokenRules = new Map();
 
 function expand(ics, from, to, meta) {
   // Ein einzelner beschädigter Termin darf nie den ganzen Kalender leeren
@@ -155,11 +166,11 @@ function expand(ics, from, to, meta) {
     try { return expandAll(ics, from, to, meta); } catch (e) { console.warn(`[kalender] Termin nicht lesbar, er wird ausgelassen: ${e.message}`); return []; }
   }
   const key = crypto.createHash('sha1').update(ics).digest('base64');
-  if (!brokenRules.has(key)) {
+  if (!(Date.now() - brokenRules.get(key) < 3600_000)) {
     try { return limited(() => expandAll(ics, from, to, meta)); } catch (e) {
       console.warn(`[kalender] Serienregel nicht auswertbar, nur der erste Termin wird angezeigt: ${e.message}`);
       if (brokenRules.size > 1000) brokenRules.clear();
-      brokenRules.add(key);
+      brokenRules.set(key, Date.now());
     }
   }
   // Als Einzeltermin zeigen – so lässt er sich noch öffnen, berichtigen und löschen
@@ -237,7 +248,8 @@ function expandAll(ics, from, to, meta, single = false) {
   return out;
 }
 
-export async function listEvents(userId, from, to, calIds) {
+// errors: nimmt auf, welche Kalender nicht geladen werden konnten ({ name, error })
+export async function listEvents(userId, from, to, calIds, errors = []) {
   const want = calIds ? new Set(calIds) : null;
   const out = [];
   if (!want || want.has('local')) {
@@ -246,18 +258,22 @@ export async function listEvents(userId, from, to, calIds) {
     }
   }
   const srcs = db.prepare('SELECT * FROM caldav WHERE user_id = ?').all(userId);
-  for (const src of srcs) {
+  await Promise.all(srcs.map(async (src) => {
     let dav;
-    try { dav = await davFor(src); } catch { continue; }
-    for (const cal of dav.calendars) {
+    try { dav = await davFor(src); } catch (e) { errors.push({ name: src.name, error: e.message }); return; }
+    await Promise.all(dav.calendars.map(async (cal) => {
       const calId = `dav:${src.id}:${b64(cal.url)}`;
-      if (want && !want.has(calId)) continue;
+      if (want && !want.has(calId)) return;
       try {
         const objs = await dav.client.fetchCalendarObjects({ calendar: cal, timeRange: { start: from.toISOString(), end: to.toISOString() }, expand: false });
         for (const o of objs) if (o.data) out.push(...expand(o.data, from, to, { id: `${calId}|${b64(o.url)}|${o.etag || ''}`, calendarId: calId }));
-      } catch (e) { console.warn('[caldav]', e.message); }
-    }
-  }
+      } catch (e) {
+        console.warn('[caldav]', e.message);
+        errors.push({ name: typeof cal.displayName === 'string' ? cal.displayName : src.name, error: e.message });
+        dropDav(src.id); // beim nächsten Mal frisch verbinden
+      }
+    }));
+  }));
   return out;
 }
 

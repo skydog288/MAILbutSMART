@@ -72,7 +72,7 @@ async function processAccount(account, r) {
     if (r.uidvalidity !== uidv || !last) {
       // Beim Aktivieren nur NEUE Nachrichten beantworten
       last = await firstUid(client, box, r) || -1;
-      db.prepare('UPDATE autoreply SET last_uid = ?, uidvalidity = ? WHERE account_id = ?').run(last, uidv, account.id);
+      db.prepare('UPDATE autoreply SET last_uid = ?, uidvalidity = ? WHERE account_id = ? AND enabled_at IS ?').run(last, uidv, account.id, r.enabled_at);
     }
     if (!box.exists || box.uidNext - 1 <= last) return;
     const replied = JSON.parse(r.replied || '{}');
@@ -120,8 +120,8 @@ async function processAccount(account, r) {
         if (e.code !== 'EENVELOPE') break;
       }
     }
-    db.prepare('UPDATE autoreply SET last_uid = ?, replied = ?, sent_day = ?, sent_count = ? WHERE account_id = ?')
-      .run(Math.min(last, hold - 1) || -1, JSON.stringify(replied), today(), Math.min(sentToday, MAX_PER_DAY), account.id);
+    db.prepare('UPDATE autoreply SET last_uid = ?, replied = ?, sent_day = ?, sent_count = ? WHERE account_id = ? AND enabled_at IS ?') // nicht, wenn die Notiz währenddessen neu eingeschaltet wurde
+      .run(Math.min(last, hold - 1) || -1, JSON.stringify(replied), today(), Math.min(sentToday, MAX_PER_DAY), account.id, r.enabled_at);
   } finally { await client.logout().catch(() => {}); }
 }
 

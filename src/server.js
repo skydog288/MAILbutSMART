@@ -229,6 +229,7 @@ const admin = (req, res, next) => (req.user.is_admin ? next() : res.status(403).
 // ---------- Ersteinrichtung & Anmeldung ----------
 // Anmeldeversuche liegen in der Datenbank und überstehen einen Neustart. Grenzen je 15 Minuten:
 //   40 je IP-Adresse · 10 je IP + Benutzername · 30 je Benutzername (gegen verteilte Angriffe von vielen IPs)
+const DUMMY_HASH = bcrypt.hashSync(crypto.randomUUID(), 12); // für unbekannte Benutzer: gleich lange rechnen wie bei bekannten
 const usedCodes = new Map(); // Schutz gegen erneute Verwendung eines TOTP-Codes (kurzlebig, darf im Speicher liegen)
 const WINDOW = 15 * 60_000;
 const countAttempts = db.prepare('SELECT COUNT(*) n FROM login_attempts WHERE key = ? AND ts > ?');
@@ -301,10 +302,11 @@ app.post('/api/login', wrap(async (req, res) => {
   };
   let u = db.prepare('SELECT * FROM users WHERE username = ?').get(username.trim());
   if (u && u.auth_source === 'local') {
-    if (!bcrypt.compareSync(password, u.password_hash)) throw failed('Benutzername oder Passwort falsch.', 'falsches Passwort', u);
+    if (!await bcrypt.compare(password, u.password_hash)) throw failed('Benutzername oder Passwort falsch.', 'falsches Passwort', u);
   } else {
     // LDAP / Active Directory
     const cfg = ldap.getConfig();
+    if (!cfg.enabled) await bcrypt.compare(password, DUMMY_HASH);
     if (!cfg.enabled) throw failed(u ? 'Die LDAP-Anmeldung ist derzeit ausgeschaltet.' : 'Benutzername oder Passwort falsch.', u ? 'LDAP ausgeschaltet' : 'unbekannter Benutzer', u);
     let info;
     try { info = await ldap.authenticate(username.trim(), password); } catch (e) {
@@ -357,9 +359,9 @@ app.put('/api/me', auth, (req, res) => {
 app.post('/api/me/password', auth, wrap(async (req, res) => {
   if (req.user.auth_source !== 'local') throw bad('Dein Passwort wird im Verzeichnis (LDAP/AD) verwaltet.');
   const { current, password } = req.body || {};
-  if (!bcrypt.compareSync(current || '', req.user.password_hash)) throw bad('Aktuelles Passwort ist falsch.', 401);
+  if (!await bcrypt.compare(String(current ?? ''), req.user.password_hash)) throw bad('Aktuelles Passwort ist falsch.', 401);
   await checkPassword(password, 'Das neue Passwort');
-  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(bcrypt.hashSync(password, 12), req.user.id);
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(await bcrypt.hash(password, 12), req.user.id);
   const ended = endSessions('user_id = ? AND token <> ?', req.user.id, req.token);
   audit({ user: req.user, ip: req.ip, action: 'password.change', detail: ended ? `${ended} andere Sitzung(en) beendet` : '' });
   res.json({ ok: true });
@@ -608,7 +610,7 @@ const acc = (req) => imap.getAccount(req.params.id, req.user.id);
 app.get('/api/accounts/:id/folders', auth, wrap(async (req, res) => res.json(await imap.listFolders(acc(req)))));
 app.post('/api/accounts/:id/folders', auth, wrap(async (req, res) => {
   const name = String(req.body?.name || '').trim();
-  if (!name || /[\\/*%]/.test(name)) throw bad('Ungültiger Ordnername.');
+  if (!name) throw bad('Ungültiger Ordnername.');
   res.json({ path: await imap.createFolder(acc(req), req.body.parent || '', name) });
 }));
 app.put('/api/accounts/:id/folders', auth, wrap(async (req, res) => {
@@ -733,7 +735,9 @@ app.get('/api/calendars', auth, wrap(async (req, res) => res.json(await cal.list
 app.get('/api/calendar/events', auth, wrap(async (req, res) => {
   const from = new Date(req.query.from), to = new Date(req.query.to);
   if (isNaN(from) || isNaN(to) || to - from > 100 * 86400_000) throw bad('Ungültiger Zeitraum');
-  res.json(await cal.listEvents(req.user.id, from, to, req.query.calendars ? String(req.query.calendars).split(',') : null));
+  const errors = [];
+  const events = await cal.listEvents(req.user.id, from, to, req.query.calendars ? String(req.query.calendars).split(',') : null, errors);
+  res.json(req.query.detail ? { events, errors } : events);
 }));
 app.post('/api/calendar/events', auth, wrap(async (req, res) => { await cal.createEvent(req.user.id, req.body.calendarId || 'local', req.body); res.json({ ok: true }); }));
 app.post('/api/calendar/events/update', auth, wrap(async (req, res) => { await cal.updateEvent(req.user.id, req.body.id, req.body); res.json({ ok: true }); }));

@@ -145,6 +145,7 @@ export async function ensureSpecialFolder(account, special, fallbackName) {
 
 // Enthält der Name das Trennzeichen des Servers (oft ein Punkt), entstünden daraus verschachtelte Ordner
 function checkFolderName(name, delim) {
+  if (/[\\/*%\u0000-\u001f]/.test(name)) throw Object.assign(new Error('Der Ordnername enthält ein ungültiges Zeichen (/ \\ * %).'), { status: 400 });
   if (delim && name.includes(delim)) throw Object.assign(new Error(`Der Ordnername darf bei diesem Mailserver kein „${delim}“ enthalten.`), { status: 400 });
 }
 export async function createFolder(account, parent, name) {

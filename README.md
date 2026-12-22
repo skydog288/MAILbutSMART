@@ -75,7 +75,8 @@
 - höchstens 50 Antworten pro Postfach und Tag (`AUTOREPLY_MAX_PER_DAY`) – schützt die Absenderadresse vor Sperrlisten
 
 **Kalender**
-- Mini-Kalender, Kalender ein- und ausblenden, ganztägige Termine, Erinnerungen
+- Mini-Kalender, Kalender ein- und ausblenden, ganztägige Termine
+- Erinnerungen als Hinweis im Fenster und auf Wunsch als Desktop-Benachrichtigung, solange MAILbutSMART in einem Tab geöffnet ist
 - Serientermine: „Nur diesen Termin“ oder „Die ganze Serie“ ändern bzw. löschen. Teilnehmer, Organisator, Ausnahmen
   und Wiederholungsregel bleiben beim Bearbeiten erhalten
 - Einladungen (.ics) aus Mails mit einem Klick übernehmen

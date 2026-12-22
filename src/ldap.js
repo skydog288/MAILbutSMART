@@ -70,7 +70,7 @@ async function connect(c) {
 function friendly(e, stage) {
   const m = String(e?.message || e);
   let t = m;
-  if (e instanceof InvalidCredentialsError || /49|invalid credentials/i.test(m)) t = stage === 'service' ? 'Das Dienstkonto (Bind-DN) konnte sich nicht anmelden – DN oder Passwort prüfen.' : 'Benutzername oder Passwort falsch.';
+  if (e instanceof InvalidCredentialsError || /invalid credentials/i.test(m)) t = stage === 'service' ? 'Das Dienstkonto (Bind-DN) konnte sich nicht anmelden – DN oder Passwort prüfen.' : 'Benutzername oder Passwort falsch.';
   else if (/ENOTFOUND|EAI_AGAIN/.test(m)) t = 'LDAP-Server nicht gefunden – Adresse prüfen.';
   else if (/ECONNREFUSED|timeout|ETIMEDOUT/i.test(m)) t = 'LDAP-Server nicht erreichbar – Adresse und Port prüfen.';
   else if (/certificate|self.signed|unable to verify/i.test(m)) t = 'Das Zertifikat des LDAP-Servers wird nicht vertraut – CA-Zertifikat hinterlegen.';
