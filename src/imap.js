@@ -143,10 +143,15 @@ export async function ensureSpecialFolder(account, special, fallbackName) {
   return r.path;
 }
 
+// Enthält der Name das Trennzeichen des Servers (oft ein Punkt), entstünden daraus verschachtelte Ordner
+function checkFolderName(name, delim) {
+  if (delim && name.includes(delim)) throw Object.assign(new Error(`Der Ordnername darf bei diesem Mailserver kein „${delim}“ enthalten.`), { status: 400 });
+}
 export async function createFolder(account, parent, name) {
   const client = await getClient(account);
   const list = await client.list();
   const delim = list[0]?.delimiter || '.';
+  checkFolderName(name, delim);
   const full = parent ? `${parent}${delim}${name}` : name;
   const r = await client.mailboxCreate(full);
   await client.mailboxSubscribe(r.path).catch(() => {});
@@ -156,6 +161,7 @@ export async function renameFolder(account, from, newName) {
   const client = await getClient(account);
   const list = await client.list();
   const f = list.find((x) => x.path === from);
+  checkFolderName(newName, f?.delimiter);
   const target = f?.parentPath ? `${f.parentPath}${f.delimiter}${newName}` : newName;
   await client.mailboxRename(from, target);
   return target;
@@ -174,9 +180,11 @@ function addr(list) { return (list || []).map((a) => ({ name: a.name || '', addr
 
 function hasAttachments(node) {
   if (!node) return false;
-  if (node.disposition === 'attachment') return true;
   if (node.childNodes) return node.childNodes.some(hasAttachments);
-  return false;
+  if (node.disposition === 'attachment') return true;
+  // Manche Programme schicken Anhänge als „inline“ – erkennbar am Dateinamen. Bilder mit Content-ID gehören zum Text.
+  const named = node.dispositionParameters?.filename || node.parameters?.name;
+  return !!named && !(node.id && /^image\//i.test(node.type || '')) && !/^text\/calendar/i.test(node.type || '');
 }
 
 function summarize(msg) {
@@ -305,16 +313,25 @@ export async function getMessage(account, folder, uid, { markSeen = true, remote
     if (markSeen && !m.flags.has('\\Seen')) await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true });
     return m;
   });
-  const p = await simpleParser(raw.source);
+  // skipImageLinks: Bilder mit Content-ID setzen wir unten selbst ein, um zu wissen, welche Teile zum Text gehören
+  const p = await simpleParser(raw.source, { skipImageLinks: true });
   const attachments = (p.attachments || []).map((a, i) => ({
     index: i, filename: a.filename || `anhang-${i + 1}`, contentType: a.contentType, size: a.size,
-    cid: a.contentId ? a.contentId.replace(/[<>]/g, '') : null, inline: a.contentDisposition === 'inline' && !!a.contentId,
+    cid: a.contentId ? a.contentId.replace(/[<>]/g, '') : null,
     hidden: !a.filename && /text\/calendar/i.test(a.contentType), // Termin-Teil der Nachricht, kein echter Anhang
   }));
   let html = p.html ? sanitizeHtml(p.html, SANITIZE) : `<div style="white-space:normal;font-family:inherit">${textToHtml(p.text)}</div>`;
-  // Inline-Bilder (cid:) auf unsere Anhangs-URL umbiegen
+  // Eingebettete Bilder (cid:) als data-URL in den Text setzen
   const base = `/api/accounts/${account.id}/message/attachment?folder=${encodeURIComponent(folder)}&uid=${uid}&index=`;
-  for (const a of attachments) if (a.cid) html = html.split(`cid:${a.cid}`).join(base + a.index);
+  const embedded = new Set();
+  html = html.replace(/\bcid:([^"'\s)<>]+)/gi, (m, ref) => {
+    let id = ref.replace(/&amp;/g, '&');
+    if (!attachments.some((a) => a.cid === id)) { try { id = decodeURIComponent(id); } catch { /* unverändert */ } }
+    const a = attachments.find((x) => x.cid === id && /^image\/[\w.+-]+$/i.test(x.contentType));
+    if (!a) return m;
+    embedded.add(a.index);
+    return `data:${a.contentType};base64,${p.attachments[a.index].content.toString('base64')}`;
+  });
   // Externe Bilder blockieren (Datenschutz / Tracking-Pixel)
   let remoteImages = 0;
   if (!remote) {
@@ -329,11 +346,12 @@ export async function getMessage(account, folder, uid, { markSeen = true, remote
     date: (p.date || raw.internalDate)?.toISOString?.(),
     messageId: p.messageId || '', references: [].concat(p.references || []), inReplyTo: p.inReplyTo || '',
     html, text: p.text || '', remoteImages,
-    attachments: attachments.filter((a) => !a.hidden && (!a.inline || !html.includes(base + a.index))),
+    attachments: attachments.filter((a) => !a.hidden && !embedded.has(a.index)),
     calendarIndex: attachments.find((a) => /text\/calendar|application\/ics/i.test(a.contentType))?.index ?? null,
     priority: p.headers.get('priority') || 'normal', readReceipt: p.headers.has('disposition-notification-to'),
     flags: { seen: true, flagged: raw.flags.has('\\Flagged'), answered: raw.flags.has('\\Answered') },
-    listUnsubscribe: h('list-unsubscribe') ? String(h('list-unsubscribe')?.url || h('list-unsubscribe')?.mail || '') : '',
+    // mailparser fasst alle List-*-Header unter „list“ zusammen
+    listUnsubscribe: String(h('list')?.unsubscribe?.url || h('list')?.unsubscribe?.mail || ''),
     calendar: attachments.some((a) => /text\/calendar|application\/ics/i.test(a.contentType)),
   };
 }

@@ -81,3 +81,10 @@ test('Antworten auf Einladungen werden abgewiesen, Termine anderer Benutzer nich
   if (!process.env.CALDAV_URL) assert.equal(await imp('local', ics('CANCEL', vevent('fremd', '05'))), 'unknown');
   assert.equal((await cal.listEvents(other, new Date('2027-04-01'), new Date('2027-04-30'))).length, 1);
 });
+
+test('Einladung mit unerfüllbarer oder ungültiger Serienregel wird abgewiesen', async () => {
+  for (const rule of ['FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30', 'FREQ=WEEKLY;BYDAY=MO;BYMONTH=13']) {
+    await assert.rejects(cal.importIcs(me, 'local', ics('REQUEST', vevent('defekt', '05', `RRULE:${rule}`))), { status: 422 });
+  }
+  assert.deepEqual(await days(), []);
+});

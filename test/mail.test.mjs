@@ -5,6 +5,12 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import tls from 'node:tls';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import nodemailer from 'nodemailer';
 import { startServer, setupAdmin, createUser } from './lib/harness.mjs';
 
 const HOST = process.env.GREENMAIL_HOST || '127.0.0.1';
@@ -170,6 +176,81 @@ test('Gespeichertes Passwort geht nicht an einen anderen Server', { skip }, asyn
   // ohne Serverwechsel weiterhin ohne Passwort möglich
   ok(await user.post('/api/accounts/test', { ...accountBody(ME), password: '', id: account.id }));
   ok(await user.put(`/api/accounts/${account.id}`, { ...accountBody(ME), password: '', sender_name: 'Erika Neu' }));
+});
+
+// Mail von außen einliefern (mit beliebigen Headern und Anhängen)
+async function deliver(mail) {
+  const t = nodemailer.createTransport({ host: HOST, port: SMTPS, secure: true, tls: { rejectUnauthorized: false } });
+  await t.sendMail({ from: `extern-${run}@test.local`, text: 'Hallo', ...mail });
+  t.close();
+}
+
+test('Abgelehnter Empfänger wird gemeldet, die anderen bekommen die Mail', { skip }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mbs-smtp-'));
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', `${dir}/k`, '-out', `${dir}/c`, '-days', '2', '-subj', '/CN=127.0.0.1'], { stdio: 'ignore' });
+  const accepted = [];
+  const smtp = tls.createServer({ key: fs.readFileSync(`${dir}/k`), cert: fs.readFileSync(`${dir}/c`) }, (c) => {
+    let body = false;
+    c.on('error', () => {});
+    c.write('220 test\r\n');
+    c.on('data', (d) => {
+      for (const l of d.toString().split('\r\n')) {
+        if (body) { if (l === '.') { body = false; c.write('250 ok\r\n'); } continue; }
+        if (!l) continue;
+        if (/^EHLO/i.test(l)) c.write('250-test\r\n250 AUTH PLAIN\r\n');
+        else if (/^AUTH/i.test(l)) c.write('235 ok\r\n');
+        else if (/^RCPT/i.test(l)) { if (/falsch@/.test(l)) c.write('550 unbekannt\r\n'); else { accepted.push(l); c.write('250 ok\r\n'); } }
+        else if (/^DATA/i.test(l)) { body = true; c.write('354 los\r\n'); }
+        else if (/^QUIT/i.test(l)) c.end('221 tschuess\r\n');
+        else c.write('250 ok\r\n');
+      }
+    });
+  }).listen(0, '127.0.0.1');
+  await new Promise((r) => smtp.once('listening', r));
+  const a = ok(await user.post('/api/accounts', accountBody(`teil-${run}@test.local`, { smtp_host: '127.0.0.1', smtp_port: smtp.address().port, skipTest: true })));
+  const r = ok(await send(a, { to: [{ address: 'gut@test.local' }, { address: 'falsch@test.local' }], subject: 'Teil', html: 'x' }));
+  assert.deepEqual(r, { ok: true, rejected: ['falsch@test.local'], copyFailed: false });
+  assert.equal(accepted.length, 1);
+  smtp.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+test('Bilder im Text werden als eingebettete Bildteile verschickt', { skip }, async () => {
+  const img = `<img src="data:image/png;base64,${PNG}">`;
+  ok(await send(account, { to: [{ address: ME }], subject: `Logo ${run}`, html: `<p>Hallo ${img} und ${img}</p>` }));
+  const m = await waitFor(async () => (await inbox(account)).messages.find((x) => x.subject === `Logo ${run}`), 'Mail mit Bild');
+  assert.equal(m.attachment, false, 'eingebettetes Bild zählt nicht als Anhang');
+  const src = (await user.get(`/api/accounts/${account.id}/message/source?folder=INBOX&uid=${m.uid}`)).text;
+  assert.doesNotMatch(src.replace(/=\r?\n/g, ''), /data:image/);
+  assert.equal(src.match(/^content-type: image\/png/gim)?.length, 1, 'gleiches Bild nur einmal');
+  const msg = ok(await user.get(`/api/accounts/${account.id}/message?folder=INBOX&uid=${m.uid}`));
+  assert.deepEqual([msg.attachments.length, msg.remoteImages], [0, 0]);
+  assert.equal(msg.html.split(`src="data:image/png;base64,${PNG}"`).length - 1, 2, 'beide Stellen zeigen das Bild');
+});
+
+test('Als „inline“ verschickte PDF zählt als Anhang, List-Unsubscribe wird erkannt', { skip }, async () => {
+  await deliver({ to: ME, subject: `PDF ${run}`, headers: { 'List-Unsubscribe': '<https://liste.test/weg>' }, attachments: [{ filename: 'r.pdf', content: Buffer.from('%PDF-1.4'), contentType: 'application/pdf', contentDisposition: 'inline' }] });
+  const m = await waitFor(async () => (await inbox(account)).messages.find((x) => x.subject === `PDF ${run}`), 'Mail mit PDF');
+  assert.equal(m.attachment, true);
+  assert.equal(ok(await user.get(`/api/accounts/${account.id}/message?folder=INBOX&uid=${m.uid}`)).listUnsubscribe, 'https://liste.test/weg');
+});
+
+test('Empfangene Logos stehen im Text und nicht zusätzlich als Anhang', { skip }, async () => {
+  const image = (n, cid) => ({ filename: `${n}.png`, content: Buffer.from(PNG, 'base64'), contentType: 'image/png', cid });
+  await deliver({ to: ME, subject: `Cid ${run}`, html: '<img src="cid:logo1"><img src="cid:logo10">', attachments: [image('eins', 'logo1'), image('zehn', 'logo10'), image('lose', 'ohne-bezug')] });
+  const m = await waitFor(async () => (await inbox(account)).messages.find((x) => x.subject === `Cid ${run}`), 'Mail mit Logos');
+  const msg = ok(await user.get(`/api/accounts/${account.id}/message?folder=INBOX&uid=${m.uid}`));
+  assert.equal(msg.html.split(`src="data:image/png;base64,${PNG}"`).length - 1, 2);
+  assert.deepEqual(msg.attachments.map((a) => a.filename), ['lose.png']); // im Text nicht verwendet → bleibt erreichbar
+});
+
+test('Ordnername mit Trennzeichen des Servers wird abgewiesen', { skip }, async () => {
+  const before = ok(await user.get(`/api/accounts/${account.id}/folders`)).length;
+  const r = await user.post(`/api/accounts/${account.id}/folders`, { parent: '', name: 'Firma e.V.' });
+  assert.equal(r.status, 400);
+  assert.match(r.json.error, /kein „\.“/);
+  assert.equal(ok(await user.get(`/api/accounts/${account.id}/folders`)).length, before);
 });
 
 test('Entwurf speichern', { skip }, async () => {

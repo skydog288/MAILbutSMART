@@ -3,7 +3,7 @@ import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import { db } from './db.js';
 import { imapConfig, guardImap } from './imap.js';
-import { sendRaw } from './smtp.js';
+import { sendRaw, embedImages } from './smtp.js';
 
 const INTERVAL = Number(process.env.AUTOREPLY_INTERVAL || 120) * 1000;
 const RESEND_DAYS = 4; // gleicher Absender bekommt frühestens nach 4 Tagen erneut eine Antwort
@@ -29,7 +29,7 @@ function shouldSkip(p, account, raw = '') {
   if (/^(mailer-daemon|postmaster|no-?reply|do-?not-?reply|bounce|notifications?)[@+.-]/.test(from)) return true;
   if (h('auto-submitted') && h('auto-submitted') !== 'no') return true;
   if (/bulk|list|junk/.test(h('precedence'))) return true;
-  if (p.headers.has('list-id') || p.headers.has('list-unsubscribe')) return true;
+  if (p.headers.has('list')) return true; // mailparser fasst alle List-*-Header (List-Id, List-Unsubscribe …) unter „list“ zusammen
   if (h('x-autoreply') || h('x-autorespond')) return true;
   return false;
 }
@@ -42,19 +42,19 @@ async function processAccount(account, r) {
   try {
     const box = await client.mailboxOpen('INBOX', { readOnly: true });
     const uidv = String(box.uidValidity);
-    let last = r.last_uid;
+    let last = r.last_uid; // 0 = noch nicht festgelegt, -1 = Posteingang war beim Aktivieren leer
     if (r.uidvalidity !== uidv || !last) {
       // Beim Aktivieren nur NEUE Nachrichten beantworten
-      db.prepare('UPDATE autoreply SET last_uid = ?, uidvalidity = ? WHERE account_id = ?').run(box.uidNext - 1, uidv, account.id);
+      db.prepare('UPDATE autoreply SET last_uid = ?, uidvalidity = ? WHERE account_id = ?').run(box.uidNext - 1 || -1, uidv, account.id);
       return;
     }
-    if (box.uidNext - 1 <= last) return;
+    if (!box.exists || box.uidNext - 1 <= last) return;
     const replied = JSON.parse(r.replied || '{}');
     const cutoff = Date.now() - RESEND_DAYS * 86400_000;
     for (const k of Object.keys(replied)) if (replied[k] < cutoff) delete replied[k];
     let sentToday = r.sent_day === today() ? r.sent_count : 0;
     const msgs = [];
-    for await (const m of client.fetch(`${last + 1}:*`, { uid: true, headers: true }, { uid: true })) if (m.uid > last) msgs.push(m);
+    for await (const m of client.fetch(`${Math.max(last, 0) + 1}:*`, { uid: true, headers: true }, { uid: true })) if (m.uid > last) msgs.push(m);
     for (const m of msgs) {
       last = Math.max(last, m.uid);
       const p = await simpleParser(m.headers);
@@ -67,7 +67,7 @@ async function processAccount(account, r) {
         continue;
       }
       try {
-        await sendRaw(account, {
+        await sendRaw(account, embedImages({
           from: { name: account.sender_name || account.name, address: account.email },
           to: from,
           subject: `${r.subject || 'Abwesenheitsnotiz'}: ${p.subject || ''}`.trim(),
@@ -75,7 +75,7 @@ async function processAccount(account, r) {
           text: r.html.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div)>/gi, '\n').replace(/<[^>]+>/g, '').trim(),
           inReplyTo: p.messageId, references: p.messageId ? [p.messageId] : undefined,
           headers: { 'Auto-Submitted': 'auto-replied', 'X-Autoreply': 'yes', Precedence: 'auto_reply' },
-        });
+        }));
         replied[from] = Date.now();
         sentToday++;
         console.log(`[abwesenheit] Antwort an ${from} (Konto ${account.email})`);

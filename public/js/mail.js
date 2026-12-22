@@ -165,14 +165,17 @@ export class MailView {
     this.loadList(true);
   }
 
+  // Vor Suche und Filter: Sonst blieben Nachrichten ausgewählt, die danach nicht mehr zu sehen sind – und „Löschen“ träfe sie
+  clearSelection() { this.selected.clear(); this.anchor = null; this.closeReader(); }
+
   setFilter(k) {
-    this.filter = k;
+    this.filter = k; this.clearSelection();
     this.filterChips.forEach((c, i) => c.classList.toggle('active', ['', 'unseen', 'flagged', 'attachment'][i] === k));
     this.loadList(true);
   }
 
   search(qs) {
-    this.query = qs;
+    this.query = qs; this.clearSelection();
     const f = this.folderList().find((x) => x.path === this.folder);
     this.listTitle.textContent = qs ? `Suche: „${qs}“` : (f?.label || this.folder);
     this.loadList(true);
@@ -211,6 +214,9 @@ export class MailView {
   }
 
   renderList() {
+    // Nur auswählbar, was auch in der Liste steht (z. B. nach dem Auffrischen verschwundene Nachrichten)
+    const shown = new Set(this.messages.map((m) => m.uid));
+    for (const uid of this.selected) if (!shown.has(uid)) this.selected.delete(uid);
     if (!this.messages.length) {
       const s = icon(this.query ? 'search' : 'inbox');
       this.msgsEl.replaceChildren(h('div', { class: 'list-empty' }, s, h('div', {}, this.query ? 'Keine Treffer gefunden.' : this.filter ? 'Keine passenden Nachrichten.' : 'Dieser Ordner ist leer.')));
@@ -282,7 +288,7 @@ export class MailView {
   }
 
   closeReader() {
-    this.current = null;
+    this.current = null; this.readToken = null; // eine noch ladende Nachricht nicht mehr anzeigen
     this.reader.className = 'reader-empty';
     this.reader.replaceChildren(this.emptyReader());
     this.renderRibbon();

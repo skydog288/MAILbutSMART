@@ -102,7 +102,9 @@ const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).cat
 const bad = (msg, status = 400) => Object.assign(new Error(msg), { status });
 
 function parseCookies(req) {
-  return Object.fromEntries((req.headers.cookie || '').split(';').map((c) => c.trim().split('=')).filter((p) => p[0]).map(([k, ...v]) => [k, decodeURIComponent(v.join('='))]));
+  // Cookies anderer Anwendungen auf derselben Domain können ungültig kodiert sein – die dürfen hier nichts auslösen
+  const decode = (v) => { try { return decodeURIComponent(v); } catch { return v; } };
+  return Object.fromEntries((req.headers.cookie || '').split(';').map((c) => c.trim().split('=')).filter((p) => p[0]).map(([k, ...v]) => [k, decode(v.join('='))]));
 }
 function setSession(req, res, userId) {
   const token = crypto.randomBytes(32).toString('hex');
@@ -289,8 +291,9 @@ app.post('/api/setup', wrap(async (req, res) => {
 }));
 
 app.post('/api/login', wrap(async (req, res) => {
-  const { username = '', password = '', totp } = req.body || {};
-  const uname = String(username).trim().toLowerCase();
+  const { totp } = req.body || {};
+  const username = String(req.body?.username ?? ''), password = String(req.body?.password ?? '');
+  const uname = username.trim().toLowerCase();
   throttle(req.ip, uname);
   const failed = (msg, detail, user) => {
     audit({ user, username: user ? undefined : String(username).trim().slice(0, 100), ip: req.ip, action: 'login', detail, ok: false });
@@ -667,8 +670,7 @@ app.post('/api/accounts/:id/messages/archive', auth, wrap(async (req, res) => {
 app.post('/api/accounts/:id/send', auth, mailUpload, wrap(async (req, res) => {
   const data = JSON.parse(req.body.data || '{}');
   if (![...(data.to || []), ...(data.cc || []), ...(data.bcc || [])].length) throw bad('Bitte mindestens einen Empfänger angeben.');
-  await smtp.sendMail(acc(req), data, req.files);
-  res.json({ ok: true });
+  res.json({ ok: true, ...await smtp.sendMail(acc(req), data, req.files) });
 }));
 app.post('/api/accounts/:id/draft', auth, mailUpload, wrap(async (req, res) => {
   res.json(await smtp.saveDraft(acc(req), JSON.parse(req.body.data || '{}'), req.files));
