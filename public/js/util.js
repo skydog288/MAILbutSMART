@@ -314,7 +314,8 @@ export async function shrinkImage(file, maxW = 600) {
 }
 
 // Nur sichere Elemente aus eingefügtem/gespeichertem HTML übernehmen (Editor-Inhalt)
-export function cleanHtml(html) {
+// holdRemote: externe Bilder nicht laden, sondern vormerken – releaseRemote() setzt sie vor dem Senden wieder ein
+export function cleanHtml(html, { holdRemote = false } = {}) {
   const doc = new DOMParser().parseFromString(`<div>${html}</div>`, 'text/html');
   // <style> würde im Editor für die ganze Oberfläche gelten (fremdes CSS aus Newslettern o. Ä.) → entfernen
   doc.querySelectorAll('script,style,title,iframe,frame,frameset,object,embed,form,input,button,select,textarea,meta,link,base,svg,math').forEach((n) => n.remove());
@@ -329,7 +330,35 @@ export function cleanHtml(html) {
       n.setAttribute('style', n.getAttribute('style').replace(/position\s*:\s*(fixed|sticky)/gi, 'position:static').replace(/expression\s*\(|behavior\s*:|-moz-binding/gi, ''));
     }
   });
+  if (holdRemote) {
+    doc.querySelectorAll('img[src]').forEach((n) => {
+      const src = n.getAttribute('src');
+      if (/^(data:|blob:|\/api\/)/i.test(src)) return;
+      n.removeAttribute('src');
+      if (src) n.setAttribute('data-mbs-src', src);
+    });
+    doc.querySelectorAll('[style]').forEach((n) => {
+      // Über das CSS-Objekt statt Textsuche: Der Browser hat maskierte Schreibweisen dort schon aufgelöst
+      const held = [...n.style].filter((p) => p.startsWith('--') || /(url|image-set|src)\(/i.test(n.style.getPropertyValue(p).replace(/url\(["']?data:/gi, '')))
+        .map((p) => [p, n.style.getPropertyValue(p)]);
+      if (!held.length) return;
+      held.forEach(([p]) => n.style.removeProperty(p));
+      n.setAttribute('data-mbs-style', held.map(([p, v]) => `${p}:${v}`).join(';'));
+    });
+  }
   return doc.body.firstChild.innerHTML;
+}
+
+// Kopie eines Editor-Inhalts mit den vorgemerkten externen Bildern. Die Kopie liegt in einem inaktiven Dokument,
+// damit der Browser die Bilder auch dabei nicht lädt.
+export function releaseRemote(root) {
+  const c = document.implementation.createHTMLDocument('').importNode(root, true);
+  c.querySelectorAll('[data-mbs-src]').forEach((n) => { n.setAttribute('src', n.getAttribute('data-mbs-src')); n.removeAttribute('data-mbs-src'); });
+  c.querySelectorAll('[data-mbs-style]').forEach((n) => {
+    n.setAttribute('style', [n.getAttribute('style')?.replace(/;\s*$/, ''), n.getAttribute('data-mbs-style')].filter(Boolean).join(';'));
+    n.removeAttribute('data-mbs-style');
+  });
+  return c;
 }
 
 // ---------- Design umschalten (Navy ⇄ Blau/Weiß) ----------

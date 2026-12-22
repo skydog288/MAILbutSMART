@@ -48,6 +48,7 @@ jobs:
         run: npm test
         env:
           REQUIRE_MAIL_TESTS: '1'
+          REQUIRE_BROWSER_TESTS: '1'   # Chrome ist auf ubuntu-latest vorinstalliert
 
       - name: Bekannte Sicherheitslücken in Abhängigkeiten
         run: npm audit --omit=dev --audit-level=high

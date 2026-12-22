@@ -378,14 +378,16 @@ npm test
 Bei jedem Push und Pull Request prüft GitHub automatisch ([`ci.yml`](.github/workflows/ci.yml)):
 - **Tests** – Ersteinrichtung, Anmeldung, 2FA, LDAP, Zugriffsmodus und HTTPS, Größen-Grenzen, Schutz vor internen Zielen,
   Sitzungen und Abmelden auf allen Geräten, Protokoll, Schlüsselwechsel, sauberes Beenden, Serientermine, Sicherung und
-  Rücksicherung sowie der echte Mailfluss (Senden, Empfangen, Anhänge, Bcc, Ordner, Entwürfe) gegen einen Test-Mailserver.
+  Rücksicherung sowie der echte Mailfluss (Senden, Empfangen, Anhänge, Bcc, Ordner, Entwürfe) gegen einen Test-Mailserver
+  und das Verfassen in einem echten Browser (Entwürfe, Postfach wechseln, Weiterleiten, Bildsperre).
   Dazu `npm audit` auf bekannte Lücken in den Abhängigkeiten
 - **Docker-Image** – baut das Image und startet es gehärtet wie in der `compose.yaml`: Health-Check, HTTPS-Umleitung,
   Ersteinrichtung, Sicherung, Rücksicherung und `docker stop`
 
 Ein Release ([`release.yml`](.github/workflows/release.yml)) führt dieselben Prüfungen aus, bevor das Image veröffentlicht wird.
 
-Der Mailfluss-Test wird lokal übersprungen, wenn kein Test-Mailserver läuft. GreenMail starten (Java nötig):
+Mailfluss- und Browser-Test werden lokal übersprungen, wenn kein Test-Mailserver läuft; der Browser-Test braucht außerdem
+Chrome oder Chromium (anderer Pfad: `CHROME_PATH`). GreenMail starten (Java nötig):
 ```bash
 java -Dgreenmail.setup.test.all -Dgreenmail.auth.disabled -Dgreenmail.hostname=127.0.0.1 -Dgreenmail.api.port=8099 -jar greenmail-standalone-2.1.3.jar
 ```

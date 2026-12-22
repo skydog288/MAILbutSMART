@@ -4,6 +4,10 @@ import { openCompose } from './compose.js';
 
 const FOLDER_ICON = { '\\Inbox': 'inbox', '\\Sent': 'send', '\\Drafts': 'draft', '\\Trash': 'trash', '\\Junk': 'junk', '\\Archive': 'archive' };
 
+// Sperrt im Mail-Rahmen jedes Nachladen externer Inhalte, solange der Benutzer die Bilder nicht freigegeben hat –
+// zusätzlich zur Bereinigung auf dem Server und unabhängig davon, wie die Adresse in der Mail geschrieben ist
+const mailCsp = (msg) => (msg.imagesShown ? '' : `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${location.origin} data:; style-src 'unsafe-inline'; font-src data:">`);
+
 export class MailView {
   constructor() {
     this.folders = {};      // accountId -> Ordnerliste
@@ -293,7 +297,7 @@ export class MailView {
     try {
       const msg = await get(`/api/accounts/${this.accountId}/message?${q({ folder: this.folder, uid, images: state.me.settings.loadImages ? 1 : '' })}`);
       if (token !== this.readToken) return;
-      msg.accountId = this.accountId;
+      msg.accountId = this.accountId; msg.imagesShown = !!state.me.settings.loadImages;
       this.current = msg;
       const lm = this.messages.find((m) => m.uid === uid);
       if (lm && !lm.seen) { lm.seen = true; this.renderList(); this.bumpUnread(-1); }
@@ -312,7 +316,7 @@ export class MailView {
   async showImages(msg) {
     try {
       const full = await get(`/api/accounts/${msg.accountId}/message?${q({ folder: msg.folder, uid: msg.uid, peek: 1, images: 1 })}`);
-      full.accountId = msg.accountId; full.remoteImages = 0;
+      full.accountId = msg.accountId; full.remoteImages = 0; full.imagesShown = true;
       this.current = full; this.renderReader(full);
     } catch (e) { fail(e); }
   }
@@ -343,7 +347,7 @@ export class MailView {
     }
     const html = msg.html;
     const frame = h('iframe', { sandbox: 'allow-same-origin allow-popups allow-popups-to-escape-sandbox', title: 'Nachricht', referrerpolicy: 'no-referrer' });
-    frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><base target="_blank"><style>
+    frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8">${mailCsp(msg)}<base target="_blank"><style>
       html,body{margin:0;padding:0;background:#fff;color:#1a1a1a;font:14px/1.55 Inter,'Segoe UI',Arial,sans-serif;word-wrap:break-word;overflow-wrap:anywhere}
       img{max-width:100%;height:auto} img[src=""]{display:none} pre{white-space:pre-wrap} blockquote{margin:0 0 0 4px;padding-left:12px;border-left:3px solid #c9d5e5;color:#445}
       table{max-width:100%} a{color:#1f5fbf}</style></head><body>${html}</body></html>`;
@@ -433,7 +437,7 @@ export class MailView {
     const m = this.current;
     const w = window.open('', '_blank');
     if (!w) return toast('Popup wurde blockiert', 'error');
-    w.document.write(`<!doctype html><title>${esc(m.subject)}</title><style>body{font:14px/1.5 Arial,sans-serif;margin:30px}h1{font-size:20px}.m{color:#555;margin-bottom:18px;border-bottom:1px solid #ccc;padding-bottom:10px}</style>
+    w.document.write(`<!doctype html>${mailCsp(m)}<title>${esc(m.subject)}</title><style>body{font:14px/1.5 Arial,sans-serif;margin:30px}h1{font-size:20px}.m{color:#555;margin-bottom:18px;border-bottom:1px solid #ccc;padding-bottom:10px}</style>
       <h1>${esc(m.subject)}</h1><div class="m">Von: ${esc(m.from.map((a) => `${a.name} <${a.address}>`).join(', '))}<br>An: ${esc(m.to.map((a) => a.address).join(', '))}<br>Datum: ${esc(longDate(m.date))}</div>${f.contentDocument.body.innerHTML}`);
     w.document.close(); w.focus(); setTimeout(() => w.print(), 300);
   }
@@ -514,16 +518,25 @@ export class MailView {
   async reply(mode) {
     if (!this.current) return;
     let msg = this.current;
+    // Die Bilder stehen dann im Zitat, werden beim Verfassen aber nicht geladen (imagesShown ist nicht gesetzt)
     if (msg.remoteImages) {
       try { msg = await get(`/api/accounts/${this.accountId}/message?${q({ folder: msg.folder, uid: msg.uid, peek: 1, images: 1 })}`); msg.accountId = this.accountId; } catch { /* dann ohne Bilder */ }
     }
     this.openComposer({ mode, accountId: this.accountId, msg });
   }
   async editDraft(uid) {
+    const accountId = this.accountId;
     try {
-      const msg = await get(`/api/accounts/${this.accountId}/message?${q({ folder: this.folder, uid, peek: 1 })}`);
-      msg.accountId = this.accountId;
-      this.openComposer({ mode: 'draft', accountId: this.accountId, msg });
+      const msg = await get(`/api/accounts/${accountId}/message?${q({ folder: this.folder, uid, peek: 1, images: 1 })}`);
+      msg.accountId = accountId; msg.imagesShown = !!state.me.settings.loadImages;
+      // Anhänge mitladen: Beim Speichern ersetzt der neue Entwurf den alten vollständig. Klappt das Laden nicht,
+      // wird der Entwurf nicht geöffnet – sonst gingen sie beim nächsten Speichern verloren.
+      const files = await Promise.all(msg.attachments.map(async (a) => {
+        const r = await fetch(`/api/accounts/${accountId}/message/attachment?${q({ folder: msg.folder, uid: msg.uid, index: a.index, download: 1 })}`, { credentials: 'same-origin' });
+        if (!r.ok) throw new Error(`Der Anhang „${a.filename}“ konnte nicht geladen werden – der Entwurf wurde nicht geöffnet.`);
+        return new File([await r.blob()], a.filename, { type: a.contentType });
+      }));
+      this.openComposer({ mode: 'draft', accountId, msg, files });
     } catch (e) { fail(e); }
   }
   openComposer(opts) {

@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import { decrypt, db } from './db.js';
 import { checkHost, allowPrivateFor } from './netguard.js';
-import { appendMessage, ensureSpecialFolder, setFlags, getAttachment, friendlyError } from './imap.js';
+import { appendMessage, ensureSpecialFolder, setFlags, getAttachment, getAccount, deleteMessages, friendlyError } from './imap.js';
 
 export function smtpConfig(a, password) {
   return {
@@ -35,14 +35,25 @@ function htmlToText(html) {
     .replace(/\n{3,}/g, '\n\n').trim();
 }
 
+// Bezug auf eine vorhandene Nachricht ({ accountId, folder, uid }): UIDs gelten nur innerhalb ihres eigenen Postfachs.
+// Wurde beim Verfassen das „Von“-Postfach gewechselt, liegt das Original in einem anderen Konto als dem sendenden.
+function sourceAccount(account, ref) {
+  return ref.accountId == null ? account : getAccount(Number(ref.accountId), account.user_id);
+}
+async function removeDraft(account, ref) {
+  try { await deleteMessages(sourceAccount(account, ref), ref.folder, [ref.uid], { permanent: true }); }
+  catch (e) { console.warn('[smtp] Alter Entwurf konnte nicht entfernt werden:', e.message); }
+}
+
 const MAIL_STYLE = 'font-family:Inter,Segoe UI,Arial,sans-serif;font-size:14px;line-height:1.5;color:#1a1a1a';
 
 export async function buildMail(account, data, files = []) {
   const attachments = files.map((f) => ({ filename: f.originalname, content: f.buffer, contentType: f.mimetype }));
   // Original-Anhänge beim Weiterleiten übernehmen
   if (data.forwardAttachments?.length && data.forwardOf) {
+    const source = sourceAccount(account, data.forwardOf);
     for (const idx of data.forwardAttachments) {
-      const a = await getAttachment(account, data.forwardOf.folder, data.forwardOf.uid, Number(idx));
+      const a = await getAttachment(source, data.forwardOf.folder, data.forwardOf.uid, Number(idx));
       attachments.push({ filename: a.filename, content: a.content, contentType: a.contentType });
     }
   }
@@ -57,7 +68,8 @@ export async function buildMail(account, data, files = []) {
   };
   if (data.inReplyTo) mail.inReplyTo = data.inReplyTo;
   if (data.references?.length) mail.references = data.references;
-  if (data.priority === 'high') mail.priority = 'high';
+  // Von Hand setzen: MailComposer wertet mail.priority nicht aus, das macht nur der normale Nodemailer-Versand
+  if (data.priority === 'high') Object.assign(mail.headers, { 'X-Priority': '1 (Highest)', 'X-MSMail-Priority': 'High', Importance: 'High' });
   if (data.readReceipt) mail.headers['Disposition-Notification-To'] = account.email;
   return mail;
 }
@@ -90,12 +102,11 @@ export async function sendMail(account, data, files) {
   } catch (e) { console.warn('[smtp] Ablage in Gesendet fehlgeschlagen:', e.message); }
 
   // Originalnachricht als beantwortet markieren
-  if (data.replyOf) await setFlags(account, data.replyOf.folder, [data.replyOf.uid], { answered: true }).catch(() => {});
-  // Entwurf entfernen, falls aus Entwurf gesendet
-  if (data.draftOf) {
-    const { deleteMessages } = await import('./imap.js');
-    await deleteMessages(account, data.draftOf.folder, [data.draftOf.uid], { permanent: true }).catch(() => {});
+  if (data.replyOf) {
+    try { await setFlags(sourceAccount(account, data.replyOf), data.replyOf.folder, [data.replyOf.uid], { answered: true }); } catch { /* nur Markierung */ }
   }
+  // Entwurf entfernen, falls aus Entwurf gesendet
+  if (data.draftOf) await removeDraft(account, data.draftOf);
   rememberRecipients(account.user_id, [...(data.to || []), ...(data.cc || []), ...(data.bcc || [])]);
 }
 
@@ -104,11 +115,8 @@ export async function saveDraft(account, data, files) {
   const raw = await compile(mail, true);
   const drafts = await ensureSpecialFolder(account, '\\Drafts', 'Drafts');
   const r = await appendMessage(account, drafts, raw, ['\\Seen', '\\Draft']);
-  if (data.draftOf) {
-    const { deleteMessages } = await import('./imap.js');
-    await deleteMessages(account, data.draftOf.folder, [data.draftOf.uid], { permanent: true }).catch(() => {});
-  }
-  return { folder: drafts, uid: r?.uid };
+  if (data.draftOf) await removeDraft(account, data.draftOf);
+  return { accountId: account.id, folder: drafts, uid: r?.uid };
 }
 
 export function rememberRecipients(userId, list) {
