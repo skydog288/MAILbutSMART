@@ -251,7 +251,7 @@ const SANITIZE = {
   allowedAttributes: {
     '*': ['style', 'class', 'align', 'valign', 'width', 'height', 'bgcolor', 'color', 'dir', 'title', 'border', 'cellpadding', 'cellspacing', 'colspan', 'rowspan', 'face', 'size'],
     a: ['href', 'name', 'target', 'style'],
-    img: ['src', 'alt', 'width', 'height', 'style', 'data-src'],
+    img: ['src', 'alt', 'width', 'height', 'style'],
   },
   allowedSchemes: ['http', 'https', 'mailto', 'tel', 'data', 'cid'],
   allowedSchemesByTag: { img: ['http', 'https', 'data', 'cid'] },
@@ -263,6 +263,31 @@ function escapeHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&am
 
 export function textToHtml(t) {
   return escapeHtml(t || '').replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>').replace(/\n/g, '<br>');
+}
+
+// Externe Inhalte aus bereinigtem HTML entfernen. Erlaubt ist nur, was eingebettet ist (data:, cid:, eigene Anhänge unter ownBase),
+// alles andere fliegt raus – so rutscht keine ungewöhnliche Schreibweise durch. Zusätzlich sperrt die Oberfläche
+// das Nachladen im Mail-Rahmen per Content-Security-Policy (z. B. für maskierte Zeichen in CSS).
+export function blockRemote(html, ownBase) {
+  let blocked = 0;
+  const embedded = (url) => /^(data:|cid:|#)/i.test(url) || url.startsWith(ownBase);
+  const css = (s) => s
+    .replace(/@import\s*[^;]+;?/gi, () => { blocked++; return ''; })
+    .replace(/image-set\(/gi, () => { blocked++; return 'blocked('; }) // ungültiger Wert → der Browser verwirft die Angabe
+    .replace(/url\(\s*(?:&quot;|&#39;|&#x27;|&apos;|["'])?\s*([^)]*)\)/gi, (m, url) => { if (embedded(url)) return m; blocked++; return 'none'; });
+  const out = html
+    .replace(/(<style[^>]*>)([\s\S]*?)(<\/style>)/gi, (_, open, body, close) => open + css(body) + close)
+    // sanitize-html schreibt Attribute immer in doppelte Anführungszeichen und maskiert < > " darin
+    .replace(/<[a-z][^>]*>/gi, (tag) => {
+      tag = tag.replace(/\sstyle="([^"]*)"/gi, (_, v) => ` style="${css(v)}"`);
+      if (!/^<img\b/i.test(tag)) return tag;
+      return tag.replace(/\ssrc="([^"]*)"/gi, (m, url) => {
+        if (embedded(url.trim())) return m;
+        if (url.trim()) blocked++;
+        return ' src=""';
+      });
+    });
+  return { html: out, blocked };
 }
 
 export async function getMessage(account, folder, uid, { markSeen = true, remote = false } = {}) {
@@ -285,22 +310,20 @@ export async function getMessage(account, folder, uid, { markSeen = true, remote
   // Externe Bilder blockieren (Datenschutz / Tracking-Pixel)
   let remoteImages = 0;
   if (!remote) {
-    html = html.replace(/<img([^>]*?)\ssrc=("|')(https?:[^"']+)\2/gi, (_, pre, q) => { remoteImages++; return `<img${pre} src=""`; });
-    // auch Hintergrundbilder, @import und srcset sperren – sonst lädt das Tracking trotzdem
-    html = html.replace(/url\(\s*(['"]?)\s*(https?:|\/\/)[^)]*\)/gi, () => { remoteImages++; return 'none'; });
-    html = html.replace(/@import\s+[^;]+;?/gi, () => { remoteImages++; return ''; });
-    html = html.replace(/\s(srcset|background)=("|')[^"']*\2/gi, (m, a, q) => { remoteImages++; return ''; });
+    const r = blockRemote(html, base);
+    html = r.html; remoteImages = r.blocked;
   }
   const h = (k) => p.headers.get(k);
   return {
     uid, folder,
     subject: p.subject || '',
-    from: addr(p.from?.value), to: addr(p.to?.value), cc: addr(p.cc?.value), replyTo: addr(p.replyTo?.value),
+    from: addr(p.from?.value), to: addr(p.to?.value), cc: addr(p.cc?.value), bcc: addr(p.bcc?.value), replyTo: addr(p.replyTo?.value),
     date: (p.date || raw.internalDate)?.toISOString?.(),
     messageId: p.messageId || '', references: [].concat(p.references || []), inReplyTo: p.inReplyTo || '',
     html, text: p.text || '', remoteImages,
     attachments: attachments.filter((a) => !a.hidden && (!a.inline || !html.includes(base + a.index))),
     calendarIndex: attachments.find((a) => /text\/calendar|application\/ics/i.test(a.contentType))?.index ?? null,
+    priority: p.headers.get('priority') || 'normal', readReceipt: p.headers.has('disposition-notification-to'),
     flags: { seen: true, flagged: raw.flags.has('\\Flagged'), answered: raw.flags.has('\\Answered') },
     listUnsubscribe: h('list-unsubscribe') ? String(h('list-unsubscribe')?.url || h('list-unsubscribe')?.mail || '') : '',
     calendar: attachments.some((a) => /text\/calendar|application\/ics/i.test(a.contentType)),

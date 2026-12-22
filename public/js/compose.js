@@ -1,5 +1,5 @@
 // MAILbutSMART – Neue E-Mail / Antworten / Weiterleiten
-import { api, get, h, icon, state, toast, fail, esc, longDate, fmtSize, richToolbar, shrinkImage, cleanHtml, dialog, menu, confirmBox } from './util.js';
+import { api, get, h, icon, state, toast, fail, esc, longDate, fmtSize, richToolbar, shrinkImage, cleanHtml, releaseRemote, dialog, menu, confirmBox } from './util.js';
 
 const PREFIX_RE = /^((re|aw|antw|wg|fw|fwd|wtr)(\[\d+\])?:\s*)+/i;
 const isEmail = (s) => /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(s);
@@ -64,7 +64,6 @@ async function inlineLocalImages(root) {
       img.src = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); });
     } catch { img.remove(); }
   }
-  root.querySelectorAll('img[data-src]').forEach((img) => { if (!img.getAttribute('src')) img.setAttribute('src', img.getAttribute('data-src')); img.removeAttribute('data-src'); });
 }
 
 function quoteHeader(msg) {
@@ -73,16 +72,19 @@ function quoteHeader(msg) {
     <b>Von:</b> ${list(msg.from)}<br><b>Gesendet:</b> ${esc(msg.date ? longDate(msg.date) : '')}<br><b>An:</b> ${list(msg.to)}<br>${msg.cc.length ? `<b>Cc:</b> ${list(msg.cc)}<br>` : ''}<b>Betreff:</b> ${esc(msg.subject)}</div><br>`;
 }
 
-export function openCompose({ mode = 'new', accountId, msg, to = [], container, folders, onClose }) {
+export function openCompose({ mode = 'new', accountId, msg, to = [], container, folders, files: initialFiles = [], onClose }) {
   const ctl = { popped: false };
-  let dirty = false, closed = false, draftOf = mode === 'draft' ? { folder: msg.folder, uid: msg.uid } : null;
-  let files = [];               // neue Anhänge (File)
+  let dirty = false, closed = false, draftOf = null;
+  // Verweis auf die Originalnachricht – immer mit ihrem Postfach, denn „Von“ kann beim Verfassen gewechselt werden
+  const msgRef = msg ? { accountId: msg.accountId ?? accountId, folder: msg.folder, uid: msg.uid } : undefined;
+  if (mode === 'draft') draftOf = msgRef;
+  let files = [...initialFiles]; // neue Anhänge und die eines geöffneten Entwurfs (File)
   let fwdAtts = [];             // Original-Anhänge beim Weiterleiten
   const account = () => state.accounts.find((a) => a.id === Number(fromSel.value));
 
   // ---------- Felder ----------
   const fromSel = h('select', { class: 'plain' }, state.accounts.map((a) => h('option', { value: a.id, selected: a.id === accountId }, `${a.sender_name || a.name} <${a.email}>`)));
-  let toInit = to, ccInit = [], subj = '';
+  let toInit = to, ccInit = [], bccInit = [], subj = '';
   const own = new Set(state.accounts.map((a) => a.email.toLowerCase()));
   if (msg && (mode === 'reply' || mode === 'replyAll')) {
     toInit = msg.replyTo.length ? msg.replyTo : msg.from;
@@ -96,14 +98,15 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
     subj = `WG: ${(msg.subject || '').replace(PREFIX_RE, '')}`;
     fwdAtts = msg.attachments.map((a) => ({ ...a, keep: true }));
   } else if (msg && mode === 'draft') {
-    toInit = msg.to; ccInit = msg.cc; subj = msg.subject;
+    toInit = msg.to; ccInit = msg.cc; bccInit = msg.bcc || []; subj = msg.subject;
   }
-  const toF = recipientField(toInit), ccF = recipientField(ccInit), bccF = recipientField([]);
+  const toF = recipientField(toInit), ccF = recipientField(ccInit), bccF = recipientField(bccInit);
   const ccRow = h('div', { class: `cf ${ccInit.length ? '' : 'hidden'}` }, h('span', { class: 'lbl' }, 'Cc'), ccF.el);
-  const bccRow = h('div', { class: 'cf hidden' }, h('span', { class: 'lbl' }, 'Bcc'), bccF.el);
+  const bccRow = h('div', { class: `cf ${bccInit.length ? '' : 'hidden'}` }, h('span', { class: 'lbl' }, 'Bcc'), bccF.el);
   const subject = h('input', { class: 'plain', placeholder: 'Betreff hinzufügen', value: subj });
   const editor = h('div', { class: 'editor', contenteditable: 'true', 'data-ph': 'Nachricht verfassen …', spellcheck: 'true' });
-  let priority = 'normal', readReceipt = false;
+  let priority = mode === 'draft' && msg.priority === 'high' ? 'high' : 'normal', readReceipt = mode === 'draft' && !!msg.readReceipt;
+  const heldNote = h('div', { class: 'banner hidden' }, icon('shield'), 'Externe Bilder werden hier zum Schutz deiner Privatsphäre nicht geladen, beim Senden aber übernommen.');
 
   // ---------- Signatur ----------
   const sigFor = (acc) => {
@@ -124,16 +127,18 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
 
   // ---------- Inhalt vorbereiten ----------
   const prepare = async () => {
+    const quoted = msg && cleanHtml(mode === 'draft' ? msg.html.replace(/^<div[^>]*>([\s\S]*)<\/div>$/, '$1') : msg.html, { holdRemote: !msg.imagesShown });
     if (msg && mode === 'draft') {
-      editor.innerHTML = cleanHtml(msg.html.replace(/^<div[^>]*>([\s\S]*)<\/div>$/, '$1'));
+      editor.innerHTML = quoted;
       await inlineLocalImages(editor);
     } else if (msg) {
       editor.innerHTML = '<div><br></div><div><br></div>';
       const q = h('div', { class: 'mbs-quote' });
-      q.innerHTML = quoteHeader(msg) + (mode === 'forward' ? cleanHtml(msg.html) : `<blockquote style="margin:0;padding-left:12px;border-left:3px solid #c9d5e5">${cleanHtml(msg.html)}</blockquote>`);
+      q.innerHTML = quoteHeader(msg) + (mode === 'forward' ? quoted : `<blockquote style="margin:0;padding-left:12px;border-left:3px solid #c9d5e5">${quoted}</blockquote>`);
       await inlineLocalImages(q);
       editor.append(q);
     } else editor.innerHTML = '<div><br></div>';
+    heldNote.classList.toggle('hidden', !editor.querySelector('[data-mbs-src], [data-mbs-style]'));
     setSignature(sigFor(account()));
     dirty = false;
     renderAtts();
@@ -197,12 +202,12 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
     priority, readReceipt, draftOf,
     inReplyTo: msg && mode !== 'forward' && mode !== 'draft' ? msg.messageId : mode === 'draft' ? msg.inReplyTo : undefined,
     references: msg && mode !== 'forward' && mode !== 'draft' ? [...(msg.references || []), msg.messageId].filter(Boolean) : mode === 'draft' ? msg.references : undefined,
-    replyOf: msg && (mode === 'reply' || mode === 'replyAll') ? { folder: msg.folder, uid: msg.uid } : undefined,
-    forwardOf: msg && mode === 'forward' ? { folder: msg.folder, uid: msg.uid } : undefined,
+    replyOf: msg && (mode === 'reply' || mode === 'replyAll') ? msgRef : undefined,
+    forwardOf: mode === 'forward' ? msgRef : undefined,
     forwardAttachments: fwdAtts.filter((a) => a.keep).map((a) => a.index),
   });
   function editorHtml() {
-    const c = editor.cloneNode(true);
+    const c = releaseRemote(editor);
     c.querySelectorAll('.sig-block, .mbs-quote').forEach((n) => n.removeAttribute('class'));
     return c.innerHTML;
   }
@@ -231,7 +236,7 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
   async function saveDraft(quiet) {
     try {
       const r = await api(`/api/accounts/${fromSel.value}/draft`, { method: 'POST', form: formData(collect()) });
-      if (r?.uid) draftOf = { folder: r.folder, uid: r.uid }; else draftOf = null;
+      if (r?.uid) draftOf = { accountId: r.accountId, folder: r.folder, uid: r.uid }; else draftOf = null;
       dirty = false;
       if (!quiet) toast('Entwurf gespeichert');
     } catch (e) { if (!quiet) fail(e); }
@@ -246,7 +251,7 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
           foot: [h('button', { class: 'btn', onclick: () => { d.close(); res(false); } }, 'Abbrechen'), h('button', { class: 'btn danger solid', onclick: () => { d.close(); res(true); } }, 'Verwerfen')] });
       });
       if (!ok) return;
-      if (draftOf) await api(`/api/accounts/${fromSel.value}/messages/delete`, { method: 'POST', body: { folder: draftOf.folder, uids: [draftOf.uid], permanent: true } }).catch(() => {});
+      if (draftOf) await api(`/api/accounts/${draftOf.accountId}/messages/delete`, { method: 'POST', body: { folder: draftOf.folder, uids: [draftOf.uid], permanent: true } }).catch(() => {});
     }
     dirty = false; close(true, !!draftOf);
   }
@@ -300,7 +305,7 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
         h('span', { class: 'lbl link', style: { width: 'auto' }, onclick: () => { bccRow.classList.toggle('hidden'); bccF.input.focus(); } }, 'Bcc')),
       ccRow, bccRow,
       h('div', { class: 'cf' }, h('span', { class: 'lbl' }, 'Betreff'), subject)),
-    attsEl, tb, h('div', { class: 'editor-wrap' }, editor));
+    attsEl, heldNote, tb, h('div', { class: 'editor-wrap' }, editor));
 
   // Dateien per Drag & Drop anhängen
   let dz = null;
