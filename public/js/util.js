@@ -165,6 +165,9 @@ export function groupLabel(d) {
 }
 export function pad(n) { return String(n).padStart(2, '0'); }
 export function localISO(d) { d = D(d); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; }
+// Der Server rechnet Termine in deutscher Zeit – darum so übergeben, auch wenn der Rechner gerade in einer anderen Zeitzone ist
+const BERLIN = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Berlin', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+export function berlinISO(d) { return BERLIN.format(D(d)).replace(' ', 'T'); }
 export function localDate(d) { d = D(d); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; }
 export function fmtSize(b) { if (b == null) return ''; if (b < 1024) return `${b} B`; if (b < 1048576) return `${Math.round(b / 1024)} KB`; return `${(b / 1048576).toFixed(1)} MB`; }
 
@@ -244,6 +247,19 @@ export function choiceBox(text, choices, { title = 'Bitte auswählen' } = {}) {
     setTimeout(() => btns[0]?.focus(), 30);
   });
 }
+// Eingegebene Link-Adresse vervollständigen: „www.example.de“ → „https://www.example.de“, „a@b.de“ → „mailto:a@b.de“
+export function linkUrl(s) {
+  s = String(s || '').trim();
+  if (!s || /^[a-z]+:\/*$/i.test(s)) return ''; // nur „https://“ stehen gelassen
+  if (/^(https?:\/\/|mailto:|tel:|sms:|cid:|ftps?:\/\/)/i.test(s) || s.startsWith('#')) return s;
+  if (/^[^\s@/:]+@[^\s@/]+$/.test(s)) return `mailto:${s}`;
+  return `https://${s.replace(/^\/+/, '')}`;
+}
+// Schaltfläche/Aktion gegen Doppelklick sperren: Ein zweiter Aufruf während des ersten tut nichts
+export function once(fn) {
+  let busy = false;
+  return async (...a) => { if (busy) return; busy = true; try { return await fn(...a); } finally { busy = false; } };
+}
 export function promptBox(title, label, value = '') {
   return new Promise((resolve) => {
     let done = false;
@@ -282,7 +298,7 @@ export function richToolbar(getEditor, { full = false, onImage } = {}) {
     class: 'icon-btn', title: 'Link einfügen (Strg+K)', onmousedown: async (e) => {
       e.preventDefault();
       const sel = window.getSelection(); const range = sel.rangeCount ? sel.getRangeAt(0) : null;
-      const url = await promptBox('Link einfügen', 'Adresse (https://… oder mailto:…)', 'https://');
+      const url = linkUrl(await promptBox('Link einfügen', 'Adresse (https://… oder mailto:…)', 'https://'));
       if (!url) return;
       getEditor().focus(); if (range) { sel.removeAllRanges(); sel.addRange(range); }
       if (range && !range.collapsed) document.execCommand('createLink', false, url);

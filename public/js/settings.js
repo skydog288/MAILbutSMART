@@ -1,5 +1,5 @@
 // MAILbutSMART – Einstellungen
-import { get, post, put, del, h, icon, state, toast, fail, dialog, confirmBox, richToolbar, shrinkImage, cleanHtml, localISO, esc } from './util.js';
+import { get, post, put, del, h, icon, state, toast, fail, dialog, confirmBox, richToolbar, shrinkImage, cleanHtml, localISO, esc, once } from './util.js';
 
 const PRESETS = {
   hetzner: { label: 'Hetzner Webhosting (konsoleH)', imap_host: 'mail.your-server.de', imap_port: 993, imap_secure: true, smtp_host: 'mail.your-server.de', smtp_port: 587, smtp_secure: false },
@@ -168,6 +168,7 @@ const PAGES = {
       useRange.onchange = sync; sync();
       const status = r.active ? h('span', { class: 'tag ok' }, 'aktiv') : r.enabled ? h('span', { class: 'tag orange' }, 'geplant') : h('span', { class: 'tag' }, 'aus');
       const save = async () => {
+        if (useRange.checked && (!start.value || !end.value)) return toast('Bitte Beginn und Ende vollständig angeben.', 'error');
         try {
           await put(`/api/accounts/${accSel.value}/autoreply`, {
             enabled: enabled.checked, subject: subject.value.trim(), html: cleanHtml(editor.innerHTML),
@@ -209,7 +210,7 @@ const PAGES = {
     } }, 'Verbinden');
     fill(sec, ...head('Kalender', 'Verbinde CalDAV-Kalender (iCloud, Nextcloud, Mailcow …). Termine werden direkt dort gespeichert und erscheinen auf allen Geräten. Zusätzlich gibt es immer den lokalen „Mein Kalender“.'),
       ...list.map((c) => h('div', { class: 'card' }, h('div', { class: 'card-row' }, icon('calendar'), h('div', { class: 'grow' }, h('div', { class: 't' }, c.name), h('div', { class: 'small muted' }, `${c.url} · ${c.username}`)),
-        h('button', { class: 'icon-btn', title: 'Verbindung entfernen', onclick: async () => { if (!await confirmBox(`Verbindung „${c.name}“ entfernen? Die Termine beim Anbieter bleiben erhalten.`, { ok: 'Entfernen', danger: true })) return; await del(`/api/caldav/${c.id}`); PAGES.calendars(sec); } }, icon('trash'))))),
+        h('button', { class: 'icon-btn', title: 'Verbindung entfernen', onclick: async () => { if (!await confirmBox(`Verbindung „${c.name}“ entfernen? Die Termine beim Anbieter bleiben erhalten.`, { ok: 'Entfernen', danger: true })) return; try { await del(`/api/caldav/${c.id}`); PAGES.calendars(sec); window.dispatchEvent(new Event('mbs:calendars-changed')); } catch (e) { fail(e); } } }, icon('trash'))))),
       h('div', { class: 'card', style: { marginTop: '14px', maxWidth: '640px' } }, h('div', { class: 'stack' },
         h('div', { class: 't' }, 'Neuen Kalender verbinden'),
         h('div', { class: 'grid2' }, h('label', { class: 'field' }, 'Anbieter', preset), h('label', { class: 'field' }, 'Bezeichnung', name)),
@@ -497,7 +498,7 @@ function userDialog(u, done) {
   const resetTotp = h('input', { type: 'checkbox' });
   const logoutAll = h('input', { type: 'checkbox' });
   const err = h('div', { class: 'err' });
-  const save = async () => {
+  const save = once(async () => {
     err.textContent = '';
     try {
       const reqT = isAdmin.checked ? !!u?.requireTotp : requireTotp.checked;
@@ -505,7 +506,7 @@ function userDialog(u, done) {
       else await put(`/api/admin/users/${u.id}`, { displayName: displayName.value, password: (!isLdap && password.value) || undefined, isAdmin: isAdmin.checked, resetTotp: resetTotp.checked, requireTotp: reqT, logoutAll: logoutAll.checked || undefined });
       d.close(); toast('Gespeichert'); done();
     } catch (e) { err.textContent = e.message; }
-  };
+  });
   const remove = async () => {
     if (!await confirmBox(`Benutzer „${u.username}“ mit allen Einstellungen, Postfach-Verbindungen und lokalen Terminen löschen?`, { ok: 'Löschen', danger: true })) return;
     try { await del(`/api/admin/users/${u.id}`); d.close(); toast('Benutzer gelöscht'); done(); } catch (e) { fail(e); }

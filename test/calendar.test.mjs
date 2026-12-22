@@ -163,3 +163,72 @@ test('Unerfüllbare Serienregeln halten den Server nicht an und lassen sich lös
   ok(await user.post('/api/calendar/events/delete', { id: list[0].id, scope: 'series' }));
   assert.deepEqual((await events()).map((e) => e.title), ['Gut']);
 });
+
+const APPLE = ['BEGIN:VALARM', 'ACTION:NONE', 'TRIGGER;VALUE=DATE-TIME:19760401T005545Z', 'END:VALARM'];
+const series = (e, changes) => user.post('/api/calendar/events/update', { ...form(e, changes), scope: 'series' });
+const single = (e, changes) => user.post('/api/calendar/events/update', { ...form(e, changes), scope: 'occurrence' });
+
+test('Erinnerung mit festem Zeitpunkt oder Termin ohne Beginn blendet nichts aus', async () => {
+  await clear();
+  ok(await addIcs('normal', ['DTSTART:20270106T100000Z', 'DTEND:20270106T110000Z', 'SUMMARY:Normal']));
+  ok(await addIcs('apple', ['DTSTART:20270107T100000Z', 'DTEND:20270107T110000Z', 'SUMMARY:Apple', ...APPLE]));
+  ok(await addIcs('apples', ['DTSTART:20270108T100000Z', 'DTEND:20270108T110000Z', 'RRULE:FREQ=WEEKLY;COUNT=2', 'SUMMARY:Serie', ...APPLE, 'BEGIN:VALARM', 'ACTION:DISPLAY', 'TRIGGER:-PT10M', 'END:VALARM']));
+  ok(await addIcs('ohne', ['SUMMARY:Ohne Beginn']));
+  const list = await events();
+  assert.deepEqual(list.map((e) => [e.title, e.reminder]), [['Normal', null], ['Apple', null], ['Serie', 10], ['Serie', 10]]);
+});
+
+test('Ungültiges Datum wird beim Anlegen abgewiesen', async () => {
+  for (const x of [{}, { start: 'xx', end: 'yy' }]) assert.equal((await user.post('/api/calendar/events', { calendarId: 'local', title: 'A', ...x })).status, 400);
+});
+
+test('Geänderter Einzeltermin zeigt und behält seine eigenen Angaben', async () => {
+  await clear();
+  ok(await user.post('/api/calendar/events', { ...SERIES, description: 'Serientext' }));
+  ok(await single((await events())[1], { description: 'nur heute', location: '', reminder: '60' }));
+  const [first, second] = await events();
+  assert.deepEqual([second.description, second.location, second.reminder], ['nur heute', '', 60]);
+  assert.deepEqual([first.description, first.location, first.reminder], ['Serientext', 'Raum 1', 15]);
+  // Nur der Titel, ohne Zeitangabe – so schickt es die Oberfläche
+  ok(await user.post('/api/calendar/events/update', { id: second.id, occurrence: second.occurrence, calendarId: 'local', allDay: false, title: 'Neu', repeat: 'weekly', scope: 'occurrence' }));
+  ok(await user.post('/api/calendar/events/update', { id: first.id, occurrence: (await events())[2].occurrence, calendarId: 'local', allDay: false, title: 'Drei', repeat: 'weekly', scope: 'occurrence' }));
+  const list = await events();
+  assert.deepEqual(list.map((e) => [e.title, e.description, e.start]), [['Jour fixe', 'Serientext', '2027-01-05T09:00:00.000Z'], ['Neu', 'nur heute', '2027-01-12T09:00:00.000Z'],
+    ['Drei', 'Serientext', '2027-01-19T09:00:00.000Z'], ['Jour fixe', 'Serientext', '2027-01-26T09:00:00.000Z']]);
+  assert.equal(list[2].end, '2027-01-19T10:00:00.000Z');
+});
+
+test('Serie verschieben behält den letzten Termin, auch wenn das Ende genau darauf liegt', async () => {
+  for (const [until, start, end, expected] of [
+    ['20270125T090000Z', '2027-01-04T11:00', '2027-01-04T12:00', ['04T10', '11T10', '18T10', '25T10']],
+    ['20270125T090000Z', '2027-01-05T10:00', '2027-01-05T11:00', ['05T09', '12T09', '19T09', '26T09']],
+    ['20270125T090000Z', '2027-01-04T09:00', '2027-01-04T10:00', ['04T08', '11T08', '18T08', '25T08']],
+  ]) {
+    await clear();
+    ok(await addIcs('ende', ['DTSTART;TZID=Europe/Berlin:20270104T100000', 'DTEND;TZID=Europe/Berlin:20270104T110000', `RRULE:FREQ=WEEKLY;UNTIL=${until}`, 'SUMMARY:S']));
+    ok(await series((await events())[0], { start, end }));
+    assert.deepEqual((await events()).map((e) => e.start.slice(8, 13)), expected);
+  }
+});
+
+test('Serienende über die Zeitumstellung hinweg', async () => {
+  await clear();
+  // letzter Termin 5. April 10 Uhr Sommerzeit = 08:00 UTC
+  ok(await addIcs('dst', ['DTSTART;TZID=Europe/Berlin:20270104T100000', 'DTEND;TZID=Europe/Berlin:20270104T110000', 'RRULE:FREQ=WEEKLY;UNTIL=20270405T080000Z', 'SUMMARY:S']));
+  ok(await series((await events())[0], { start: '2027-01-04T11:00', end: '2027-01-04T12:00' }));
+  const april = (await user.get('/api/calendar/events?from=2027-04-01T00:00:00Z&to=2027-04-30T00:00:00Z')).json;
+  assert.deepEqual(april.map((e) => e.start), ['2027-04-05T09:00:00.000Z']);
+});
+
+test('Umstellung auf ganztägig und zurück: gelöschte Termine bleiben gelöscht, geänderte erhalten', async () => {
+  await clear();
+  ok(await user.post('/api/calendar/events', { ...SERIES, start: '2027-01-04T10:00', end: '2027-01-04T11:00' }));
+  let list = await events();
+  ok(await user.post('/api/calendar/events/delete', { id: list[1].id, occurrence: list[1].occurrence, scope: 'occurrence' }));
+  ok(await single(list[2], { title: 'Anders', start: '2027-01-19T15:00', end: '2027-01-19T16:00' }));
+  ok(await series((await events())[0], { allDay: true, start: '2027-01-04', end: '2027-01-04' }));
+  list = (await events()).filter((e) => e.start < '2027-02');
+  assert.deepEqual(list.map((e) => [e.title, e.start, e.allDay]), [['Jour fixe', '2027-01-04', true], ['Anders', '2027-01-19T14:00:00.000Z', false], ['Jour fixe', '2027-01-25', true]]);
+  ok(await series(list[0], { allDay: false, start: '2027-01-04T08:00', end: '2027-01-04T09:00' }));
+  assert.deepEqual((await events()).map((e) => [e.title, e.start]), [['Jour fixe', '2027-01-04T07:00:00.000Z'], ['Anders', '2027-01-19T14:00:00.000Z'], ['Jour fixe', '2027-01-25T07:00:00.000Z']]);
+});
