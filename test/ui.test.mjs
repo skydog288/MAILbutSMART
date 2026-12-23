@@ -42,7 +42,7 @@ const mail = (subject) => smtp.sendMail({ from: 'x@test.local', to: account.emai
 
 before(async () => {
   if (skip) return;
-  srv = await startServer({ TLS_INSECURE: '1', ALLOWED_INTERNAL_HOSTS: HOST, TZ: 'Europe/Berlin', CALDAV_TIMEOUT_MS: '1500' });
+  srv = await startServer({ TLS_INSECURE: '1', ALLOWED_INTERNAL_HOSTS: HOST, TZ: 'Europe/Berlin', CALDAV_TIMEOUT_MS: '1500', ALLOW_INSECURE_TRANSPORT: '1' });
   const { admin } = await setupAdmin(srv);
   user = await createUser(srv, admin);
   const email = `ui-${Date.now().toString(36)}@test.local`;

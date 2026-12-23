@@ -190,6 +190,10 @@ function CREATE_EXTRA() {
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, user_id INTEGER, username TEXT NOT NULL DEFAULT '',
     ip TEXT NOT NULL DEFAULT '', action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', ok INTEGER NOT NULL DEFAULT 1)`);
   db.exec('CREATE INDEX IF NOT EXISTS audit_log_ts ON audit_log (ts)');
+  db.exec(`CREATE TABLE IF NOT EXISTS send_operations (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL, fingerprint TEXT NOT NULL, created INTEGER NOT NULL,
+    result TEXT, PRIMARY KEY (user_id, request_id))`);
 }
 
 // ---------- Schlüsselwechsel ----------
@@ -247,5 +251,6 @@ export function userSettings(user) {
 setInterval(() => {
   db.prepare('DELETE FROM sessions WHERE expires < ?').run(Date.now());
   db.prepare('DELETE FROM login_attempts WHERE ts < ?').run(Date.now() - 3600_000);
+  db.prepare('DELETE FROM send_operations WHERE created < ?').run(Date.now() - 30 * 86400_000);
   if (AUDIT_DAYS > 0) db.prepare('DELETE FROM audit_log WHERE ts < ?').run(Date.now() - AUDIT_DAYS * 86400_000);
 }, 3600_000).unref();

@@ -24,7 +24,7 @@ const ok = (r) => { assert.equal(r.status, 200, r.text); return r.json; };
 const until = async (fn, what) => { for (let i = 0; i < 50; i++) { if (await fn()) return; await new Promise((r) => setTimeout(r, 100)); } throw new Error(`Zeitüberschreitung: ${what}`); };
 
 before(async () => {
-  srv = await startServer({ TLS_INSECURE: '1', ALLOWED_INTERNAL_HOSTS: `${HOST},127.0.0.1` });
+  srv = await startServer({ TLS_INSECURE: '1', ALLOWED_INTERNAL_HOSTS: `${HOST},127.0.0.1`, ALLOW_INSECURE_TRANSPORT: '1' });
   const { admin } = await setupAdmin(srv);
   user = await createUser(srv, admin);
 });

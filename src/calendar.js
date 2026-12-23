@@ -4,7 +4,8 @@ import ICAL from 'ical.js';
 import crypto from 'node:crypto';
 import vm from 'node:vm';
 import { db, decrypt } from './db.js';
-import { checkHost, allowPrivateFor } from './netguard.js';
+import { Agent } from 'undici';
+import { checkHost, allowPrivateFor, pinnedLookup } from './netguard.js';
 
 const TZ = process.env.TZ || 'Europe/Berlin';
 const PALETTE = ['#F28C28', '#8FB8E8', '#5FC9A4', '#E36F8F', '#B79CF2', '#F2C94C', '#6FD0E3'];
@@ -39,7 +40,9 @@ export async function guardDav(url, userId) {
   let u;
   try { u = new URL(url); } catch { throw Object.assign(new Error('Ungültige CalDAV-Adresse.'), { status: 400 }); }
   if (!/^https?:$/.test(u.protocol)) throw Object.assign(new Error('Die CalDAV-Adresse muss mit https:// beginnen.'), { status: 400 });
-  await checkHost(u.hostname, { allowPrivate: allowPrivateFor(userId), label: 'Der CalDAV-Server' });
+  const addresses = await checkHost(u.hostname, { allowPrivate: allowPrivateFor(userId), label: 'Der CalDAV-Server' });
+  if (u.protocol !== 'https:' && process.env.ALLOW_INSECURE_TRANSPORT !== '1') throw fail('Der CalDAV-Server muss HTTPS verwenden.', 400);
+  return addresses;
 }
 
 // Jede Anfrage an den CalDAV-Server – auch Weiterleitungen und Adressen, die der Server selbst nennt
@@ -54,17 +57,23 @@ export function guardedFetch(userId) {
     opts.signal ??= AbortSignal.timeout(DAV_TIMEOUT_MS);
     const follow = (opts.redirect ?? 'follow') === 'follow';
     for (let hop = 0; ; hop++) {
-      await guardDav(url.href, userId);
+      const addresses = await guardDav(url.href, userId);
+      const dispatcher = new Agent({ connect: { lookup: pinnedLookup(addresses) } });
       let res;
-      try { res = await fetch(url, { ...opts, redirect: 'manual' }); } catch (e) {
+      try { res = await fetch(url, { ...opts, redirect: 'manual', dispatcher }); } catch (e) {
+        void dispatcher.destroy().catch(() => {});
         throw e.name === 'TimeoutError' ? fail('Der CalDAV-Server antwortet nicht.', 502) : fail(`Der CalDAV-Server ist nicht erreichbar (${e.cause?.code || e.message}).`, 502);
       }
+      // Schließen, sobald der Aufrufer den Antwortkörper gelesen hat. Kein Wiederverwenden ungeprüfter Sockets.
+      void dispatcher.close().catch(() => {});
       // tsdav behandelt eine abgelehnte Abfrage wie einen leeren Kalender – Termine würden ohne Hinweis fehlen
       if (opts.method === 'REPORT' && res.status >= 400) {
+        await res.body?.cancel();
         throw fail([401, 403].includes(res.status) ? 'Der CalDAV-Server lehnt die Anmeldung ab – bitte die Verbindung in den Einstellungen neu einrichten.' : `Der CalDAV-Server meldet Fehler ${res.status}.`, 502);
       }
       const location = res.headers.get('location');
       if (!follow || ![301, 302, 303, 307, 308].includes(res.status) || !location) return res;
+      await res.body?.cancel();
       if (hop >= MAX_REDIRECTS) throw Object.assign(new Error('Der CalDAV-Server leitet zu oft weiter.'), { status: 502 });
       const next = new URL(location, url);
       // Zugangsdaten nicht an einen anderen Server weitergeben

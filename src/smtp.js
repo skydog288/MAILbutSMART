@@ -3,20 +3,20 @@ import nodemailer from 'nodemailer';
 import crypto from 'node:crypto';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import { decrypt, db } from './db.js';
-import { checkHost, allowPrivateFor } from './netguard.js';
-import { appendMessage, ensureSpecialFolder, setFlags, getAttachment, getAccount, deleteMessages, friendlyError } from './imap.js';
+import { checkHost, allowPrivateFor, pinnedTarget } from './netguard.js';
+import { appendMessage, ensureSpecialFolder, setFlags, getAttachments, getAccount, deleteMessages, friendlyError } from './imap.js';
 
-export function smtpConfig(a, password) {
+export function smtpConfig(a, password, target = {}) {
   return {
-    host: a.smtp_host, port: a.smtp_port, secure: !!a.smtp_secure,
-    requireTLS: !a.smtp_secure && a.smtp_port !== 25,
+    host: a.smtp_host, port: a.smtp_port, secure: !!a.smtp_secure, ...target,
+    requireTLS: !a.smtp_secure && process.env.ALLOW_INSECURE_TRANSPORT !== '1',
     auth: { user: a.username, pass: password ?? decrypt(a.password_enc) },
     tls: { rejectUnauthorized: process.env.TLS_INSECURE !== '1' },
     connectionTimeout: 20000,
   };
 }
 
-export const guardSmtp = (a) => checkHost(a.smtp_host, { allowPrivate: allowPrivateFor(a.user_id), label: 'Der SMTP-Server' });
+export const guardSmtp = async (a) => pinnedTarget(a.smtp_host, await checkHost(a.smtp_host, { allowPrivate: allowPrivateFor(a.user_id), label: 'Der SMTP-Server' }));
 
 export async function testSmtp(cfg) {
   const t = nodemailer.createTransport(cfg);
@@ -63,14 +63,30 @@ export function embedImages(mail) {
   return { ...mail, html, attachments };
 }
 
-export async function buildMail(account, data, files = []) {
+export function checkAttachments(attachments, limits) {
+  if (!limits) return;
+  if (attachments.length > limits.maxAttachmentFiles) throw Object.assign(new Error(`Zu viele Anhänge (höchstens ${limits.maxAttachmentFiles}).`), { status: 400 });
+  const size = attachments.reduce((n, a) => n + a.content.length, 0);
+  if (size > limits.maxAttachmentMb * 1024 * 1024) throw Object.assign(new Error(`Die Anhänge sind zusammen zu groß (höchstens ${limits.maxAttachmentMb} MB).`), { status: 413 });
+}
+
+export async function buildMail(account, data, files = [], limits) {
   const attachments = files.map((f) => ({ filename: f.originalname, content: f.buffer, contentType: f.mimetype }));
-  // Original-Anhänge beim Weiterleiten übernehmen
+  checkAttachments(attachments, limits);
+  // Anzahl vor dem Abruf prüfen und Original nur einmal laden/parsen.
   if (data.forwardAttachments?.length && data.forwardOf) {
+    const indices = data.forwardAttachments;
+    if (!Array.isArray(indices) || indices.some((i) => !Number.isSafeInteger(i) || i < 0) || new Set(indices).size !== indices.length) {
+      throw Object.assign(new Error('Ungültige Anhangsauswahl.'), { status: 400 });
+    }
+    if (limits && attachments.length + indices.length > limits.maxAttachmentFiles) throw Object.assign(new Error(`Zu viele Anhänge (höchstens ${limits.maxAttachmentFiles}).`), { status: 400 });
     const source = sourceAccount(account, data.forwardOf);
-    for (const idx of data.forwardAttachments) {
-      const a = await getAttachment(source, data.forwardOf.folder, data.forwardOf.uid, Number(idx));
+    // MIME-Quelltext enthält Base64 und weitere nicht ausgewählte Teile. Begrenzen,
+    // bevor die komplette Nachricht in den Speicher geholt wird.
+    const maxSourceBytes = limits ? Math.max(20, limits.maxAttachmentMb * 4) * 1024 * 1024 : Infinity;
+    for (const a of await getAttachments(source, data.forwardOf.folder, data.forwardOf.uid, indices, maxSourceBytes)) {
       attachments.push({ filename: a.filename, content: a.content, contentType: a.contentType });
+      checkAttachments(attachments, limits);
     }
   }
   const html = `<div style="${MAIL_STYLE}">${data.html || ''}</div>`;
@@ -87,7 +103,9 @@ export async function buildMail(account, data, files = []) {
   // Von Hand setzen: MailComposer wertet mail.priority nicht aus, das macht nur der normale Nodemailer-Versand
   if (data.priority === 'high') Object.assign(mail.headers, { 'X-Priority': '1 (Highest)', 'X-MSMail-Priority': 'High', Importance: 'High' });
   if (data.readReceipt) mail.headers['Disposition-Notification-To'] = account.email;
-  return embedImages(mail);
+  const embedded = embedImages(mail);
+  checkAttachments(embedded.attachments, limits);
+  return embedded;
 }
 
 // keepBcc nur für die Ablage in „Gesendet“ – die versendete Fassung darf keinen Bcc-Header enthalten
@@ -100,20 +118,25 @@ function compile(mail, keepBcc = false) {
 }
 
 // Liefert { rejected, copyFailed }: abgelehnte Empfänger und ob die Kopie in „Gesendet“ fehlt
-export async function sendMail(account, data, files) {
-  const mail = await buildMail(account, data, files);
+export async function sendMail(account, data, files, limits) {
+  const mail = await buildMail(account, data, files, limits);
   mail.messageId = `<${crypto.randomUUID()}@${account.email.split('@')[1] || 'mailbutsmart'}>`;
   mail.date = new Date();
   const raw = await compile(mail);            // ohne Bcc – geht an die Empfänger
   const rawSent = await compile(mail, true);  // mit Bcc – nur für „Gesendete Elemente“
-  await guardSmtp(account);
-  const t = nodemailer.createTransport(smtpConfig(account));
+  const target = await guardSmtp(account);
+  const t = nodemailer.createTransport(smtpConfig(account, undefined, target));
   let rejected = [], copyFailed = false;
   try {
     const info = await t.sendMail({ envelope: { from: account.email, to: [...fmt(data.to), ...fmt(data.cc), ...fmt(data.bcc)].map((r) => r.address || r) }, raw });
     // Nur wenn alle abgelehnt werden, ist es ein Fehler – einzelne Ablehnungen stehen hier
     rejected = (info.rejected || []).map((r) => r.address || r);
-  } catch (err) { throw friendlyError(err); } finally { t.close(); }
+  } catch (err) {
+    const e = friendlyError(err);
+    // Bei verloren gegangener SMTP-Bestätigung kann die Mail bereits angenommen worden sein.
+    e.deliveryUncertain = !['EENVELOPE', 'EAUTH', 'ETLS', 'EDNS'].includes(err.code);
+    throw e;
+  } finally { t.close(); }
 
   // Kopie in "Gesendete Elemente"
   try {
@@ -128,12 +151,13 @@ export async function sendMail(account, data, files) {
   // Entwurf entfernen, falls aus Entwurf gesendet
   if (data.draftOf) await removeDraft(account, data.draftOf);
   const bad = new Set(rejected.map((r) => r.toLowerCase()));
-  rememberRecipients(account.user_id, [...(data.to || []), ...(data.cc || []), ...(data.bcc || [])].filter((r) => !bad.has(String(r?.address).toLowerCase())));
+  try { rememberRecipients(account.user_id, [...(data.to || []), ...(data.cc || []), ...(data.bcc || [])].filter((r) => !bad.has(String(r?.address).toLowerCase()))); }
+  catch (e) { console.warn('[smtp] Empfängervorschläge konnten nicht gespeichert werden:', e.message); }
   return { rejected, copyFailed };
 }
 
-export async function saveDraft(account, data, files) {
-  const mail = await buildMail(account, data, files);
+export async function saveDraft(account, data, files, limits) {
+  const mail = await buildMail(account, data, files, limits);
   const raw = await compile(mail, true);
   const drafts = await ensureSpecialFolder(account, '\\Drafts', 'Drafts');
   const r = await appendMessage(account, drafts, raw, ['\\Seen', '\\Draft']);
@@ -149,7 +173,7 @@ export function rememberRecipients(userId, list) {
 
 // Direktversand ohne Ablage (für automatische Antworten)
 export async function sendRaw(account, mail) {
-  await guardSmtp(account);
-  const t = nodemailer.createTransport(smtpConfig(account));
+  const target = await guardSmtp(account);
+  const t = nodemailer.createTransport(smtpConfig(account, undefined, target));
   try { await t.sendMail(mail); } finally { t.close(); }
 }

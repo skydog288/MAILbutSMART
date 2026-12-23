@@ -4,7 +4,7 @@ import { simpleParser } from 'mailparser';
 import sanitizeHtml from 'sanitize-html';
 import { EventEmitter } from 'node:events';
 import { db, decrypt } from './db.js';
-import { checkHost, allowPrivateFor } from './netguard.js';
+import { checkHost, allowPrivateFor, pinnedTarget } from './netguard.js';
 
 export const events = new EventEmitter();
 events.setMaxListeners(0);
@@ -17,9 +17,10 @@ export function getAccount(accountId, userId) {
   return a;
 }
 
-export function imapConfig(a, password) {
+export function imapConfig(a, password, target = {}) {
   return {
-    host: a.imap_host, port: a.imap_port, secure: !!a.imap_secure,
+    host: a.imap_host, port: a.imap_port, secure: !!a.imap_secure, ...target,
+    ...(!a.imap_secure && process.env.ALLOW_INSECURE_TRANSPORT !== '1' ? { doSTARTTLS: true } : {}),
     auth: { user: a.username, pass: password ?? decrypt(a.password_enc) },
     logger: quiet, emitLogs: false,
     tls: { rejectUnauthorized: process.env.TLS_INSECURE !== '1' },
@@ -28,7 +29,7 @@ export function imapConfig(a, password) {
 }
 
 // Vor jedem Verbindungsaufbau: Ziel darf nicht im Container oder (für Nicht-Admins) im internen Netz liegen
-export const guardImap = (a) => checkHost(a.imap_host, { allowPrivate: allowPrivateFor(a.user_id), label: 'Der IMAP-Server' });
+export const guardImap = async (a) => pinnedTarget(a.imap_host, await checkHost(a.imap_host, { allowPrivate: allowPrivateFor(a.user_id), label: 'Der IMAP-Server' }));
 
 // ---------- Verbindungs-Pool (eine Arbeitsverbindung je Konto) ----------
 const pool = new Map(); // accountId -> { client, connecting, lastUse }
@@ -37,22 +38,26 @@ export async function getClient(account) {
   let entry = pool.get(account.id);
   if (entry?.client?.usable) { entry.lastUse = Date.now(); return entry.client; }
   if (entry?.connecting) return entry.connecting;
-  const client = new ImapFlow(imapConfig(account));
-  entry = { client, lastUse: Date.now() };
-  entry.connecting = guardImap(account)
-    .then(() => client.connect().catch((err) => { throw friendlyError(err); }))
-    .then(() => { entry.connecting = null; return client; })
-    .catch((err) => { pool.delete(account.id); throw err; });
-  client.on('error', () => {});
-  client.on('close', () => { if (pool.get(account.id)?.client === client) pool.delete(account.id); });
-  pool.set(account.id, entry);
+  entry = { client: null, lastUse: Date.now() };
+  const current = entry;
+  entry.connecting = (async () => {
+    const target = await guardImap(account);
+    if (pool.get(account.id) !== current) throw new Error('Postfach wurde geändert.');
+    const client = current.client = new ImapFlow(imapConfig(account, undefined, target));
+    client.on('error', () => {});
+    client.on('close', () => { if (pool.get(account.id) === current) pool.delete(account.id); });
+    try { await client.connect(); } catch (err) { client.close(); throw friendlyError(err); }
+    return client;
+  })().then((client) => { current.connecting = null; return client; })
+    .catch((err) => { if (pool.get(account.id) === current) pool.delete(account.id); throw err; });
+  pool.set(account.id, current);
   return entry.connecting;
 }
 
 export function dropClient(accountId) {
   searches.delete(accountId);
   const e = pool.get(accountId);
-  if (e) { pool.delete(accountId); e.client.logout().catch(() => {}); }
+  if (e) { pool.delete(accountId); e.client?.logout().catch(() => {}); }
   // Überwachung nicht beenden, sondern neu verbinden: Sie wird von allen offenen Browser-Tabs geteilt.
   // Mit den neuen Zugangsdaten geht es weiter; gibt es das Konto nicht mehr, endet sie von selbst.
   const w = watchers.get(accountId);
@@ -61,7 +66,7 @@ export function dropClient(accountId) {
 
 // Unbenutzte Verbindungen nach 10 Minuten schließen
 setInterval(() => {
-  for (const [id, e] of pool) if (Date.now() - e.lastUse > 600_000) { pool.delete(id); e.client.logout().catch(() => {}); }
+  for (const [id, e] of pool) if (Date.now() - e.lastUse > 600_000) { pool.delete(id); e.client?.logout().catch(() => {}); }
   for (const [id, s] of searches) if (Date.now() - s.lastUse > 600_000) searches.delete(id);
 }, 60_000).unref();
 
@@ -455,12 +460,27 @@ export async function getMessage(account, folder, uid, { markSeen = true, remote
   };
 }
 
-export async function getAttachment(account, folder, uid, index) {
-  const raw = await withMailbox(account, folder, (c) => c.fetchOne(String(uid), { uid: true, source: true }, { uid: true }), true);
+// Beim Weiterleiten wird die ursprüngliche Nachricht nur einmal geparst.
+export async function getAttachments(account, folder, uid, indices, maxSourceBytes = Infinity) {
+  const raw = await withMailbox(account, folder, async (c) => {
+    if (Number.isFinite(maxSourceBytes)) {
+      const m = await c.fetchOne(String(uid), { size: true }, { uid: true });
+      if (!m) throw Object.assign(new Error('Nachricht nicht gefunden'), { status: 404 });
+      if (m.size > maxSourceBytes) throw Object.assign(new Error('Die ursprüngliche Nachricht ist zu groß zum Weiterleiten.'), { status: 413 });
+    }
+    return c.fetchOne(String(uid), { uid: true, source: true }, { uid: true });
+  }, true);
+  if (!raw?.source) throw Object.assign(new Error('Nachricht nicht gefunden'), { status: 404 });
+  if (raw.source.length > maxSourceBytes) throw Object.assign(new Error('Die ursprüngliche Nachricht ist zu groß zum Weiterleiten.'), { status: 413 });
   const p = await simpleParser(raw.source);
-  const a = p.attachments?.[index];
-  if (!a) { const e = new Error('Anhang nicht gefunden'); e.status = 404; throw e; }
-  return a;
+  return indices.map((index) => {
+    const a = p.attachments?.[index];
+    if (!a) throw Object.assign(new Error('Anhang nicht gefunden'), { status: 404 });
+    return a;
+  });
+}
+export async function getAttachment(account, folder, uid, index) {
+  return (await getAttachments(account, folder, uid, [index]))[0];
 }
 
 export async function getSource(account, folder, uid) {
@@ -526,12 +546,13 @@ async function watch(accountId, w) {
     w.restart = false;
     const account = db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId); // immer mit aktuellen Zugangsdaten
     if (!account) { stopWatcher(accountId, w); return; }
-    try { await guardImap(account); } catch (e) {
+    let target;
+    try { target = await guardImap(account); } catch (e) {
       console.warn(`[imap] Überwachung für ${account.email} beendet: ${e.message}`);
       stopWatcher(accountId, w); return;
     }
     if (w.stopped) return;
-    const client = new ImapFlow(imapConfig(account));
+    const client = new ImapFlow(imapConfig(account, undefined, target));
     w.client = client;
     client.on('error', () => {});
     try {

@@ -83,6 +83,8 @@ export async function saveOpenDrafts() {
 export function openCompose({ mode = 'new', accountId, msg, to = [], container, folders, files: initialFiles = [], onClose }) {
   const ctl = { popped: false };
   let dirty = false, closed = false, closing = false, sending = false, draftOf = null;
+  // Auch auf HTTP-LAN funktioniert getRandomValues; randomUUID braucht HTTPS.
+  const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('');
   // Verweis auf die Originalnachricht – immer mit ihrem Postfach, denn „Von“ kann beim Verfassen gewechselt werden
   const msgRef = msg ? { accountId: msg.accountId ?? accountId, folder: msg.folder, uid: msg.uid } : undefined;
   if (mode === 'draft') draftOf = msgRef;
@@ -228,30 +230,33 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
 
   const sendBtn = h('button', { class: 'btn primary', onclick: () => send() }, icon('send'), 'Senden');
   async function send() {
-    const data = collect();
-    const all = [...data.to, ...data.cc, ...data.bcc];
-    if (!all.length) { toast('Bitte mindestens einen Empfänger angeben.', 'error'); toF.input.focus(); return; }
-    const invalid = all.filter((r) => !isEmail(r.address));
-    if (invalid.length) { toast(`Ungültige Adresse: ${invalid[0].address}`, 'error'); return; }
-    if (!data.subject.trim() && !await confirmBox('Die Nachricht hat keinen Betreff. Trotzdem senden?', { ok: 'Trotzdem senden', title: 'Kein Betreff' })) return;
-    const ownEl = editor.cloneNode(true); ownEl.querySelectorAll('.mbs-quote, .sig-block').forEach((n) => n.remove());
-    const own = ownEl.textContent.toLowerCase();
-    if (/(anhang|anlage|angehängt|beigefügt|attached)/.test(own) && !files.length && !data.forwardAttachments.length && !await confirmBox('Im Text ist von einem Anhang die Rede, aber es ist keiner angehängt. Trotzdem senden?', { ok: 'Trotzdem senden', title: 'Anhang vergessen?' })) return;
-    const tooBig = attProblem();
-    if (tooBig) { toast(tooBig, 'error'); return; }
-    sendBtn.disabled = true; sendBtn.replaceChildren(h('span', { class: 'spinner' }), 'Wird gesendet …');
+    if (sending || closing || closed) return;
     sending = true;
     try {
+      const data = collect();
+      const all = [...data.to, ...data.cc, ...data.bcc];
+      if (!all.length) { toast('Bitte mindestens einen Empfänger angeben.', 'error'); toF.input.focus(); return; }
+      const invalid = all.filter((r) => !isEmail(r.address));
+      if (invalid.length) { toast(`Ungültige Adresse: ${invalid[0].address}`, 'error'); return; }
+      if (!data.subject.trim() && !await confirmBox('Die Nachricht hat keinen Betreff. Trotzdem senden?', { ok: 'Trotzdem senden', title: 'Kein Betreff' })) return;
+      const ownEl = editor.cloneNode(true); ownEl.querySelectorAll('.mbs-quote, .sig-block').forEach((n) => n.remove());
+      const own = ownEl.textContent.toLowerCase();
+      if (/(anhang|anlage|angehängt|beigefügt|attached)/.test(own) && !files.length && !data.forwardAttachments.length && !await confirmBox('Im Text ist von einem Anhang die Rede, aber es ist keiner angehängt. Trotzdem senden?', { ok: 'Trotzdem senden', title: 'Anhang vergessen?' })) return;
+      const tooBig = attProblem();
+      if (tooBig) { toast(tooBig, 'error'); return; }
+      sendBtn.disabled = true; sendBtn.replaceChildren(h('span', { class: 'spinner' }), 'Wird gesendet …');
       await saving; // läuft noch eine Entwurfs-Sicherung, erst deren neuen Entwurf kennen – sonst bliebe er übrig
       data.draftOf = draftOf;
+      data.requestId = requestId;
       const r = await api(`/api/accounts/${fromSel.value}/send`, { method: 'POST', form: formData(data) });
       if (r.rejected?.length) {
-        const d = dialog({ title: 'Nicht an alle zugestellt', body: h('div', { class: 'dialog-body' }, `Der Mailserver hat ${r.rejected.length === 1 ? 'diesen Empfänger' : 'diese Empfänger'} abgelehnt: ${r.rejected.join(', ')}. Alle anderen haben die Nachricht bekommen.`),
+        const d = dialog({ title: 'Nicht an alle zugestellt', body: h('div', { class: 'dialog-body' }, `Der Mailserver hat ${r.rejected.length === 1 ? 'diesen Empfänger' : 'diese Empfänger'} abgelehnt: ${r.rejected.join(', ')}. Für alle anderen wurde die Nachricht vom Mailserver angenommen.`),
           foot: [h('button', { class: 'btn primary', onclick: () => d.close() }, 'OK')] });
       } else toast('Nachricht gesendet');
       if (r.copyFailed) toast('Die Nachricht wurde gesendet, die Kopie konnte aber nicht in „Gesendet“ abgelegt werden.', 'error');
       dirty = false; close(true);
-    } catch (e) { sending = false; fail(e); sendBtn.disabled = false; sendBtn.replaceChildren(icon('send'), 'Senden'); }
+    } catch (e) { fail(e); }
+    finally { sending = false; if (!closed) { sendBtn.disabled = false; sendBtn.replaceChildren(icon('send'), 'Senden'); } }
   }
   // Sicherungen laufen nacheinander, damit jede den Entwurf der vorigen ersetzt. Liefert, ob es geklappt hat.
   let saving = Promise.resolve(true);
@@ -270,6 +275,7 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
   const autosave = setInterval(() => { if (dirty && !closing && !sending && (editor.innerText.trim().length > 20 || subject.value)) saveDraft(true); }, 90_000);
 
   async function discard() {
+    if (sending) return;
     if (dirty || draftOf) {
       const ok = await new Promise((res) => {
         const d = dialog({ title: 'Nachricht verwerfen?', body: h('div', { class: 'dialog-body' }, draftOf ? 'Der gespeicherte Entwurf wird ebenfalls gelöscht.' : 'Deine Änderungen gehen verloren.'),
@@ -303,7 +309,7 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
     onClose?.(changed);
   }
   let closeRun = null;
-  ctl.close = () => (closeRun ??= close().finally(() => { closeRun = null; }));
+  ctl.close = () => sending ? Promise.resolve(false) : (closeRun ??= close().finally(() => { closeRun = null; }));
   openWindows.add(ctl);
 
   // Tab schließen oder neu laden: Der Browser fragt nach, solange etwas nicht gesichert oder noch unterwegs ist
@@ -311,9 +317,9 @@ export function openCompose({ mode = 'new', accountId, msg, to = [], container, 
   window.addEventListener('beforeunload', onUnload);
 
   const onKey = (e) => {
-    if (!root.isConnected || document.querySelector('.overlay')) return;
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); send(); }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveDraft(); }
+    if (!root.isConnected || !root.contains(e.target) || document.querySelector('.overlay')) return;
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); if (!e.repeat) send(); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); if (!sending && !e.repeat) saveDraft(); }
   };
   document.addEventListener('keydown', onKey);
 

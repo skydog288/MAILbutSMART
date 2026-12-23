@@ -141,7 +141,7 @@ Gut zu wissen:
 
 ## Updates und Versionen
 
-Jede Version bekommt ein Git-Tag (z. B. `v1.2.0`). GitHub führt dann alle Tests aus, baut das Image für amd64 und arm64,
+Jede Version bekommt ein Git-Tag (z. B. `v1.2.1`). GitHub führt dann alle Tests aus, baut das Image für amd64 und arm64,
 legt es unter [`ghcr.io/skydog288/mailbutsmart`](https://github.com/skydog288/MAILbutSMART/pkgs/container/mailbutsmart)
 ab und erstellt ein [Release](https://github.com/skydog288/MAILbutSMART/releases) mit der Liste der Änderungen.
 
@@ -149,7 +149,7 @@ ab und erstellt ein [Release](https://github.com/skydog288/MAILbutSMART/releases
 |---|---|
 | `1` | alle Updates der Version 1 – **empfohlen, steht in der `compose.yaml`** |
 | `1.2` | nur Fehlerbehebungen von 1.2 |
-| `1.2.0` | genau diese Version – Updates nur von Hand |
+| `1.2.1` | genau diese Version – Updates nur von Hand |
 | `latest` | immer das neueste Release, auch eine künftige Version 2 mit größeren Änderungen |
 
 **Update einspielen** (in Dockhand: Stack mit „Pull“ neu laden):
@@ -163,7 +163,7 @@ Zurück auf eine ältere Version: das Image-Tag z. B. auf `1.1.0` setzen.
 **Neue Version veröffentlichen:** in `package.json` die Version erhöhen, mergen und das Tag setzen.
 Passen Tag und `package.json` nicht zusammen, bricht der Release-Workflow ab.
 ```bash
-git tag v1.2.0 && git push origin v1.2.0
+git tag v1.2.1 && git push origin v1.2.1
 ```
 
 Selbst bauen statt das fertige Image laden: in der `compose.yaml` die `image:`-Zeile durch `build: .` und
@@ -178,6 +178,7 @@ Selbst bauen statt das fertige Image laden: in der `compose.yaml` die `image:`-Z
   ersten 5 Zeichen des Hashs, nie das Passwort). Ist der Dienst nicht erreichbar, wird das Passwort trotzdem angenommen
 - Schutz vor Brute-Force (Grenze je IP, je Benutzername und je Kombination, übersteht einen Neustart) und vor CSRF
 - Ersteinrichtung nur mit Einrichtungscode aus dem Container-Log
+- 2FA-Einrichtung ist an die Sitzung gebunden und läuft nach 10 Minuten ab; Einrichtung und Abschaltung sind auf 10 Versuche in 15 Minuten begrenzt. Andere Sitzungen werden bei erfolgreicher Einrichtung beendet.
 
 **Sitzungen**
 - **Angemeldete Geräte** unter Einstellungen → Sicherheit: Browser, IP, Anmeldezeit und letzte Aktivität je Sitzung;
@@ -194,7 +195,10 @@ Selbst bauen statt das fertige Image laden: in der `compose.yaml` die `image:`-Z
 - Postfach-, CalDAV- und LDAP-Passwörter sowie 2FA-Geheimnisse sind mit AES-256-GCM verschlüsselt, der Schlüssel lässt sich auslagern und wechseln
 - Schutz vor Verbindungen ins interne Netz: Postfach- und CalDAV-Server im Container selbst (localhost), auf Link-Local-Adressen
   (z. B. 169.254.169.254) und – für normale Benutzer – in privaten Netzen werden abgewiesen, auch über CalDAV-Weiterleitungen.
-  Admins dürfen interne Server eintragen, für alle freigeben lassen sie sich mit `ALLOWED_INTERNAL_HOSTS`
+  Admins dürfen interne Server eintragen, für alle freigeben lassen sie sich mit `ALLOWED_INTERNAL_HOSTS`. Explizite Ausnahmen nur für tatsächlich vertrauenswürdige Ziele setzen. Geprüfte DNS-Adressen werden direkt für IMAP/SMTP/CalDAV verwendet; nicht auflösbare Ziele werden vor dem Verbindungsaufbau abgelehnt.
+- IMAP/SMTP erfordern TLS (auch STARTTLS), CalDAV erfordert HTTPS. Nur für lokale Testserver ist `ALLOW_INSECURE_TRANSPORT=1` verfügbar.
+- Versand-Kennungen verhindern wiederholtes Absenden aus demselben Verfassen-Fenster auch nach Neustart (30 Tage); bei unklarem SMTP-Status erfolgt kein automatischer Neuversand.
+- Anhangsgrenzen gelten serverseitig für die Summe aus hochgeladenen, weitergeleiteten und eingebetteten Dateien.
 - Sicherheits-Header (CSP, Permissions-Policy, Cross-Origin-Schutz, HSTS bei HTTPS)
 
 **Container**
@@ -342,6 +346,7 @@ Alle Werte sind optional. Die wichtigsten stehen schon kommentiert in der [`comp
 | `AUTOREPLY_MAX_PER_DAY` | 50 | maximale Anzahl Abwesenheitsantworten pro Postfach und Tag |
 | `AUTOREPLY_INTERVAL` | 120 | Prüfintervall der Abwesenheitsnotiz in Sekunden |
 | `TZ` | Europe/Berlin | Zeitzone für den Kalender |
+| `ALLOW_INSECURE_TRANSPORT` | – | `1` erlaubt unverschlüsseltes IMAP/SMTP und HTTP-CalDAV – **nur zum Testen**; sonst wird TLS/HTTPS erzwungen |
 | `TLS_INSECURE` | – | `1` schaltet die Zertifikatsprüfung für IMAP/SMTP ab – **nur zum Testen**, erzeugt eine Warnung im Log |
 
 **Betrieb**
