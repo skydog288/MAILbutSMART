@@ -61,8 +61,8 @@ async function firstUid(client, box, r) {
 }
 
 async function processAccount(account, r) {
-  await guardImap(account);
-  const client = new ImapFlow(imapConfig(account));
+  const target = await guardImap(account);
+  const client = new ImapFlow(imapConfig(account, undefined, target));
   client.on('error', () => {});
   await client.connect();
   try {

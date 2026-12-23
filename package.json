@@ -1,6 +1,6 @@
 {
   "name": "mailbutsmart",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Webmail im ITbutSMART-Design (IMAP, SMTP, CalDAV)",
   "scripts": {
     "start": "node src/server.js",
@@ -22,7 +22,8 @@
     "qrcode": "^1.5.4",
     "sanitize-html": "^2.19.0",
     "selfsigned": "^5.5.0",
-    "tsdav": "^2.5.2"
+    "tsdav": "^2.5.2",
+    "undici": "^7.30.5"
   },
   "devDependencies": {
     "ldapjs": "^3.0.7",

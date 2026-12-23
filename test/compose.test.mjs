@@ -346,6 +346,40 @@ test('Abgelehnter Empfänger wird nach dem Senden angezeigt', { skip }, async ()
   await page.unroute('**/send');
 });
 
+test('Strg+Enter sendet nur das fokussierte von zwei Verfassen-Fenstern', { skip }, async () => {
+  await page.goto(srv.url);
+  await page.getByRole('button', { name: 'Neue E-Mail' }).click();
+  const first = compose().first();
+  await first.locator('.rcpts input').first().fill(C.email);
+  await first.locator('input[placeholder^="Betreff"]').fill('Nicht senden');
+  await first.getByTitle('In eigenem Fenster').click();
+  await page.getByRole('button', { name: 'Neue E-Mail' }).click();
+  const active = page.locator('.compose:not(.popout)');
+  await active.locator('.rcpts input').first().fill(C.email);
+  const subject = active.locator('input[placeholder^="Betreff"]');
+  await subject.fill('Nur dieses Fenster senden');
+  const sent = [];
+  await page.route('**/send', async (route) => {
+    sent.push(route.request().postData());
+    // Doppeltes Auslösen während der laufenden Anfrage ebenfalls prüfen.
+    await new Promise((r) => setTimeout(r, 300));
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true,"rejected":[],"copyFailed":false}' });
+  });
+  const result = page.waitForResponse((r) => r.url().endsWith('/send'));
+  await subject.press('Control+Enter');
+  await subject.press('Control+Enter');
+  assert.equal((await result).status(), 200);
+  await active.waitFor({ state: 'detached' });
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /Nur dieses Fenster senden/);
+  assert.doesNotMatch(sent[0], /Nicht senden/);
+  assert.equal(await page.locator('.compose.popout').count(), 1);
+  await page.unroute('**/send');
+  // Das andere Fenster schließen, ohne einen zusätzlichen Versand auszulösen.
+  await page.locator('.compose.popout').getByTitle('Verwerfen').click();
+  await page.locator('.overlay').getByRole('button', { name: 'Verwerfen' }).click();
+});
+
 test('Abmelden sichert offene Texte vorher als Entwurf', { skip }, async () => {
   await page.goto(srv.url);
   await page.getByRole('button', { name: 'Neue E-Mail' }).click();

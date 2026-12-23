@@ -146,3 +146,22 @@ test('Ungültig kodiertes Cookie einer anderen Anwendung und falsche Datentypen 
     assert.equal(login.status, 401);
   } finally { await own.stop(); }
 });
+
+test('2FA-Einrichtung ist an die Sitzung gebunden; alte Sitzungen werden beendet', async () => {
+  const a = await createUser(srv, admin, 'totp-session');
+  const b = client(srv.url);
+  await b.post('/api/login', { username: 'totp-session', password: PASSWORD });
+  const setup = await a.post('/api/me/totp/setup');
+  const code = await totpCode(setup.json.secret);
+  assert.equal((await b.post('/api/me/totp/enable', { token: code })).status, 400);
+  assert.equal((await a.post('/api/me/totp/enable', { token: code })).status, 200);
+  assert.equal((await b.get('/api/me')).status, 401);
+  assert.equal((await a.get('/api/me')).json.totp, true);
+});
+
+test('Fehlversuche bei TOTP-Einrichtung werden pro Benutzer begrenzt', async () => {
+  const a = await createUser(srv, admin, 'totp-limit');
+  await a.post('/api/me/totp/setup');
+  for (let i = 0; i < 10; i++) assert.equal((await a.post('/api/me/totp/enable', { token: 'ungültig' })).status, 400);
+  assert.equal((await a.post('/api/me/totp/enable', { token: 'ungültig' })).status, 429);
+});

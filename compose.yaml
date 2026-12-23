@@ -1,7 +1,7 @@
 # MAILbutSMART – Stack für Dockhand / docker compose
 services:
   mailbutsmart:
-    # Fertiges Image aus der GitHub-Registry: 1 = alle 1.x-Updates, 1.2 = nur Fehlerbehebungen, 1.2.0 = genau diese Version.
+    # Fertiges Image aus der GitHub-Registry: 1 = alle 1.x-Updates, 1.2 = nur Fehlerbehebungen, 1.2.1 = genau diese Version.
     # Siehe README, „Updates und Versionen“. Selbst bauen statt laden: diese Zeile durch „build: .“ und
     # „image: mailbutsmart:latest“ ersetzen.
     image: ghcr.io/skydog288/mailbutsmart:1

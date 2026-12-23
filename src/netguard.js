@@ -32,38 +32,54 @@ for (const entry of (process.env.ALLOWED_INTERNAL_HOSTS || '').split(',').map((x
 
 const typeOf = (a) => (net.isIPv6(a) ? 'ipv6' : 'ipv4');
 const unmap = (a) => (/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.test(a) ? a.replace(/^::ffff:/i, '') : a);
-const cache = new Map(); // host -> { addrs, at }
+// Kein DNS-Cache: die geprüfte Adresse wird unmittelbar für den Socket verwendet.
+export const normalizeHost = (host) => String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+const reject = (message) => Object.assign(new Error(message), { status: 400 });
 
-async function resolve(host) {
-  if (net.isIP(host)) return [host];
-  const c = cache.get(host);
-  if (c && Date.now() - c.at < 60_000) return c.addrs;
+export async function checkHost(host, { allowPrivate = false, label = 'Server', deferUnresolved = false, lookup = dns.lookup } = {}) {
+  const h = normalizeHost(host);
+  if (!h) throw reject(`${label}: Servername fehlt.`);
   let addrs;
-  try { addrs = (await dns.lookup(host, { all: true, verbatim: true })).map((a) => a.address); } catch { return []; } // Fehler meldet später die Verbindung selbst
-  cache.set(host, { addrs, at: Date.now() });
-  return addrs;
+  try { addrs = net.isIP(h) ? [h] : (await lookup(h, { all: true, verbatim: true })).map((a) => a.address); }
+  catch { if (deferUnresolved) return []; throw reject(`${label} „${host}“ konnte nicht aufgelöst werden.`); }
+  if (!addrs.length) {
+    if (deferUnresolved) return [];
+    throw reject(`${label} „${host}“ konnte nicht aufgelöst werden.`);
+  }
+  for (const raw of addrs) {
+    const a = unmap(raw), t = typeOf(a);
+    if (!net.isIP(a)) throw reject(`${label}: Ungültige IP-Adresse.`);
+    // Explizite, vom Betreiber konfigurierte Ausnahmen (auch für lokale Testserver).
+    if (allowedNames.has(h) || ALLOWED.check(a, t)) continue;
+    if (ALWAYS.check(a, t)) throw reject(`${label} „${host}“ zeigt auf eine gesperrte Adresse (${a}). Verbindungen zum Container selbst und zu Link-Local-Adressen sind nicht erlaubt.`);
+    if (!allowPrivate && PRIVATE.check(a, t)) throw reject(`${label} „${host}“ liegt im internen Netz (${a}). Das dürfen nur Administratoren eintragen – oder der Admin gibt den Server in ALLOWED_INTERNAL_HOSTS frei.`);
+  }
+  return [...new Set(addrs.map(unmap))];
 }
 
-// Wirft einen Fehler (status 400), wenn das Ziel nicht erlaubt ist
-export async function checkHost(host, { allowPrivate = false, label = 'Server' } = {}) {
-  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!h) return;
-  if (allowedNames.has(h)) return;
-  for (const raw of await resolve(h)) {
-    const a = unmap(raw);
-    const t = typeOf(a);
-    if (ALLOWED.check(a, t)) continue;
-    if (ALWAYS.check(a, t)) {
-      throw Object.assign(new Error(`${label} „${host}“ zeigt auf eine gesperrte Adresse (${a}). Verbindungen zum Container selbst und zu Link-Local-Adressen sind nicht erlaubt.`), { status: 400 });
-    }
-    if (!allowPrivate && PRIVATE.check(a, t)) {
-      throw Object.assign(new Error(`${label} „${host}“ liegt im internen Netz (${a}). Das dürfen nur Administratoren eintragen – oder der Admin gibt den Server in ALLOWED_INTERNAL_HOSTS frei.`), { status: 400 });
-    }
-  }
+// Mailbibliotheken erhalten eine geprüfte IP statt eines erneut aufzulösenden Namens.
+// Der ursprüngliche Name bleibt für TLS-SNI und Zertifikatsprüfung erhalten.
+export function pinnedTarget(host, addresses) {
+  const name = normalizeHost(host);
+  const address = addresses.find((a) => net.isIPv4(a)) || addresses[0];
+  if (!address) throw reject('Servername konnte nicht aufgelöst werden.');
+  return { host: address, ...(!net.isIP(name) ? { servername: name } : {}) };
+}
+
+// HTTP behält Host-Header und TLS-Namen bei; der Dispatcher löst ausschließlich
+// die zuvor geprüften Adressen auf. Er wird pro Anfrage erzeugt.
+export function pinnedLookup(addresses) {
+  return (_hostname, options, callback) => {
+    const family = typeof options === 'number' ? options : options?.family;
+    const matches = addresses.filter((a) => !family || net.isIP(a) === family);
+    if (!matches.length) return callback(Object.assign(new Error('Keine geprüfte Adresse für diese Adressfamilie'), { code: 'ENOTFOUND' }));
+    if (options?.all) return callback(null, matches.map((address) => ({ address, family: net.isIP(address) })));
+    callback(null, matches[0], net.isIP(matches[0]));
+  };
 }
 
 // Interne Netze sind für Administratoren erlaubt
 export function allowPrivateFor(userId) {
   return !!db.prepare('SELECT is_admin FROM users WHERE id = ?').get(userId)?.is_admin;
 }
-export const checkForUser = (host, userId, label) => checkHost(host, { allowPrivate: allowPrivateFor(userId), label });
+export const checkForUser = (host, userId, label, options = {}) => checkHost(host, { ...options, allowPrivate: allowPrivateFor(userId), label });

@@ -127,7 +127,7 @@ test('CalDAV: Weiterleitung auf eine gesperrte Adresse wird nicht verfolgt', asy
     res.writeHead(301, { location: `http://127.0.0.1:${port}/intern${req.url}` }); res.end();
   }).listen(port, '127.0.0.1');
   // „localhost“ ist freigegeben (als Name), 127.0.0.1 als Ziel bleibt gesperrt
-  const srv = await startServer({ ALLOWED_INTERNAL_HOSTS: 'localhost' });
+  const srv = await startServer({ ALLOWED_INTERNAL_HOSTS: 'localhost', ALLOW_INSECURE_TRANSPORT: '1' });
   try {
     const { admin } = await setupAdmin(srv);
     const r = await admin.post('/api/caldav', { url: `http://localhost:${port}/dav/`, username: 'u', password: 'p' });

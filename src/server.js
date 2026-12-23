@@ -12,6 +12,7 @@ import { db, DATA_DIR, encrypt, decrypt, userSettings, totpRequired, hashToken, 
 import * as ldap from './ldap.js';
 import * as imap from './imap.js';
 import * as smtp from './smtp.js';
+import { sendOnce } from './sendguard.js';
 import * as cal from './calendar.js';
 import { startAutoreply, isActive } from './autoreply.js';
 import { startBackups } from './backup.js';
@@ -38,6 +39,7 @@ if (process.env.TLS_INSECURE === '1') {
   console.warn('[sicherheit] Verbindungen können abgehört und manipuliert werden. Nur zum Testen verwenden.');
   console.warn('[sicherheit] ==================================================================');
 }
+if (process.env.ALLOW_INSECURE_TRANSPORT === '1') console.warn('[sicherheit] ALLOW_INSECURE_TRANSPORT=1: unverschlüsselte Mail-/CalDAV-Verbindungen sind erlaubt. Nur für Testumgebungen.');
 app.disable('x-powered-by');
 
 // Zugriffsmodus (ACCESS_MODE: open/local/proxy) und lokaler HTTPS-Port – siehe src/access.js
@@ -100,6 +102,7 @@ app.use((req, res, next) => {
 // ---------- Hilfsfunktionen ----------
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const bad = (msg, status = 400) => Object.assign(new Error(msg), { status });
+const verifyTotp = async (secret, token) => /^\d{6}$/.test(token) && !!(await otp.verify({ secret, token, epochTolerance: 30 }))?.valid;
 
 function parseCookies(req) {
   // Cookies anderer Anwendungen auf derselben Domain können ungültig kodiert sein – die dürfen hier nichts auslösen
@@ -191,7 +194,10 @@ async function checkLdapSession(row) {
         return false;
       }
       // r === null: Domänencontroller nicht erreichbar → Sitzung bleibt, nächster Versuch nach dem Prüfintervall
-      if (r?.adminManaged) db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(r.isAdmin ? 1 : 0, row.id);
+      if (r?.adminManaged) {
+        db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(r.isAdmin ? 1 : 0, row.id);
+        if (row.is_admin && !r.isAdmin) for (const a of db.prepare('SELECT id FROM accounts WHERE user_id = ?').all(row.id)) imap.dropClient(a.id);
+      }
       db.prepare('UPDATE sessions SET ldap_checked = ? WHERE user_id = ?').run(Date.now(), row.id);
       return true;
     })().finally(() => ldapChecks.delete(row.id)));
@@ -283,6 +289,7 @@ app.post('/api/setup', wrap(async (req, res) => {
   const { username, password, displayName } = req.body || {};
   if (!username) throw bad('Benutzername angeben.');
   await checkPassword(password);
+  if (!needsSetup() || !setupToken) throw bad('Bereits eingerichtet', 409);
   const r = db.prepare('INSERT INTO users (username, display_name, password_hash, is_admin) VALUES (?, ?, ?, 1)').run(username.trim(), displayName || username, bcrypt.hashSync(password, 12));
   setupToken = null;
   console.log(`[einrichtung] Administrator ${username.trim()} angelegt – Ersteinrichtung abgeschlossen.`);
@@ -330,7 +337,7 @@ app.post('/api/login', wrap(async (req, res) => {
   if (u.totp_secret) {
     if (!totp) return res.json({ needTotp: true });
     const code = String(totp).replace(/\s/g, '');
-    const ok = (await otp.verify({ secret: decrypt(u.totp_secret), token: code, epochTolerance: 30 }))?.valid;
+    const ok = await verifyTotp(decrypt(u.totp_secret), code);
     if (!ok) throw failed('Der Bestätigungscode ist ungültig.', 'falscher 2FA-Code', u);
     if (usedCodes.get(u.id) === code) throw failed('Dieser Code wurde gerade schon verwendet – bitte den nächsten abwarten.', '2FA-Code erneut verwendet', u);
     usedCodes.set(u.id, code); setTimeout(() => { if (usedCodes.get(u.id) === code) usedCodes.delete(u.id); }, 120_000).unref();
@@ -392,30 +399,47 @@ app.post('/api/me/sessions/logout-others', auth, (req, res) => {
 });
 
 // Zwei-Faktor-Anmeldung (TOTP, z. B. Microsoft/Google Authenticator, Bitwarden)
-const pendingTotp = new Map();
+const pendingTotp = new Map(); // Sitzungshash -> { secret, expires, userId }
+const TOTP_SETUP_TTL = 10 * 60_000;
+// Persistente, getrennte Limits je Nutzer (auch bei mehreren Sitzungen/IPs).
+const totpAttempt = (userId) => {
+  const now = Date.now(), key = `totp|${userId}`;
+  if (countAttempts.get(key, now - WINDOW).n >= 10) throw bad('Zu viele 2FA-Versuche – bitte 15 Minuten warten.', 429);
+  addAttempt.run(key, now);
+};
+setInterval(() => { for (const [k, p] of pendingTotp) if (p.expires < Date.now()) pendingTotp.delete(k); }, 60_000).unref();
 app.post('/api/me/totp/setup', auth, wrap(async (req, res) => {
   if (req.user.totp_secret) throw bad('Die Zwei-Faktor-Anmeldung ist bereits eingerichtet.', 409);
   const secret = otp.generateSecret();
-  pendingTotp.set(req.user.id, secret);
+  pendingTotp.set(req.token, { secret, expires: Date.now() + TOTP_SETUP_TTL, userId: req.user.id });
   const uri = otp.generateURI({ issuer: 'MAILbutSMART', label: req.user.username, secret });
   res.json({ secret, qr: await QRCode.toDataURL(uri, { margin: 1, width: 220, color: { dark: '#0B1626', light: '#FFFFFF' } }) });
 }));
 app.post('/api/me/totp/enable', auth, wrap(async (req, res) => {
-  const secret = pendingTotp.get(req.user.id);
-  if (!secret) throw bad('Bitte die Einrichtung neu starten.');
-  const ok = (await otp.verify({ secret, token: String(req.body?.token || '').replace(/\s/g, ''), epochTolerance: 30 }))?.valid;
+  if (req.user.totp_secret) throw bad('Die Zwei-Faktor-Anmeldung ist bereits eingerichtet.', 409);
+  const pending = pendingTotp.get(req.token);
+  if (!pending || pending.expires < Date.now()) { pendingTotp.delete(req.token); throw bad('Bitte die Einrichtung neu starten.'); }
+  totpAttempt(req.user.id);
+  const { secret } = pending;
+  const ok = await verifyTotp(secret, String(req.body?.token || '').replace(/\s/g, ''));
   if (!ok) throw bad('Code stimmt nicht – Uhrzeit am Handy prüfen und erneut versuchen.');
-  db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').run(encrypt(secret), req.user.id);
-  pendingTotp.delete(req.user.id);
+  const updated = db.prepare('UPDATE users SET totp_secret = ? WHERE id = ? AND totp_secret IS NULL').run(encrypt(secret), req.user.id);
+  if (!updated.changes) throw bad('Die Zwei-Faktor-Anmeldung ist bereits eingerichtet.', 409);
+  for (const [key, p] of pendingTotp) if (p.userId === req.user.id) pendingTotp.delete(key);
+  endSessions('user_id = ? AND token <> ?', req.user.id, req.token);
+  db.prepare('DELETE FROM login_attempts WHERE key = ?').run(`totp|${req.user.id}`);
   audit({ user: req.user, ip: req.ip, action: 'totp.enable' });
   res.json({ ok: true });
 }));
 app.delete('/api/me/totp', auth, wrap(async (req, res) => {
   if (totpRequired(req.user)) throw bad(req.user.is_admin ? 'Für Administratoren ist die Zwei-Faktor-Anmeldung Pflicht.' : 'Die Zwei-Faktor-Anmeldung wurde für dein Konto vom Administrator verpflichtend gemacht.', 403);
+  if (!req.user.totp_secret) throw bad('Die Zwei-Faktor-Anmeldung ist nicht eingerichtet.', 400);
+  totpAttempt(req.user.id);
   const code = String(req.body?.token || '').replace(/\s/g, '');
-  const ok = code && (await otp.verify({ secret: decrypt(req.user.totp_secret), token: code, epochTolerance: 30 }))?.valid;
+  const ok = await verifyTotp(decrypt(req.user.totp_secret), code);
   if (!ok) throw bad('Der Bestätigungscode ist ungültig.', 401);
   db.prepare('UPDATE users SET totp_secret = NULL WHERE id = ?').run(req.user.id);
+  db.prepare('DELETE FROM login_attempts WHERE key = ?').run(`totp|${req.user.id}`);
   audit({ user: req.user, ip: req.ip, action: 'totp.disable' });
   res.json({ ok: true });
 }));
@@ -457,6 +481,7 @@ app.put('/api/admin/users/:id', auth, admin, wrap(async (req, res) => {
   if (displayName !== undefined) db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(displayName, id);
   if (isAdmin !== undefined) {
     db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(isAdmin ? 1 : 0, id);
+    if (target.is_admin && !isAdmin) for (const a of db.prepare('SELECT id FROM accounts WHERE user_id = ?').all(id)) imap.dropClient(a.id);
     if (!!isAdmin !== !!target.is_admin) changes.push(isAdmin ? 'Admin-Rechte erteilt' : 'Admin-Rechte entzogen');
   }
   if (resetTotp) { db.prepare('UPDATE users SET totp_secret = NULL WHERE id = ?').run(id); endSessions('user_id = ?', id); changes.push('2FA zurückgesetzt'); }
@@ -548,10 +573,10 @@ function storedPassword(old, a) {
   return decrypt(old.password_enc);
 }
 async function testAccount(a, password, userId) {
-  await netguard.checkForUser(a.imap_host, userId, 'Der IMAP-Server');
-  await netguard.checkForUser(a.smtp_host, userId, 'Der SMTP-Server');
-  await imap.testImap(imap.imapConfig(a, password)).catch((e) => { throw bad(`IMAP: ${e.message}`, 502); });
-  await smtp.testSmtp(smtp.smtpConfig(a, password)).catch((e) => { throw bad(`SMTP: ${e.message}`, 502); });
+  const imapTarget = netguard.pinnedTarget(a.imap_host, await netguard.checkForUser(a.imap_host, userId, 'Der IMAP-Server'));
+  const smtpTarget = netguard.pinnedTarget(a.smtp_host, await netguard.checkForUser(a.smtp_host, userId, 'Der SMTP-Server'));
+  await imap.testImap(imap.imapConfig(a, password, imapTarget)).catch((e) => { throw bad(`IMAP: ${e.message}`, 502); });
+  await smtp.testSmtp(smtp.smtpConfig(a, password, smtpTarget)).catch((e) => { throw bad(`SMTP: ${e.message}`, 502); });
 }
 
 app.get('/api/accounts', auth, (req, res) => res.json(db.prepare('SELECT * FROM accounts WHERE user_id = ? ORDER BY sort, id').all(req.user.id).map(publicAccount)));
@@ -566,7 +591,7 @@ app.post('/api/accounts', auth, wrap(async (req, res) => {
   const a = accountInput(req.body);
   if (!req.body.password) throw bad('Bitte das Postfach-Passwort angeben.');
   if (!req.body.skipTest) await testAccount(a, req.body.password, req.user.id);
-  else { await netguard.checkForUser(a.imap_host, req.user.id, 'Der IMAP-Server'); await netguard.checkForUser(a.smtp_host, req.user.id, 'Der SMTP-Server'); }
+  else { await netguard.checkForUser(a.imap_host, req.user.id, 'Der IMAP-Server', { deferUnresolved: true }); await netguard.checkForUser(a.smtp_host, req.user.id, 'Der SMTP-Server', { deferUnresolved: true }); }
   const sort = db.prepare('SELECT COALESCE(MAX(sort), 0) + 1 s FROM accounts WHERE user_id = ?').get(req.user.id).s;
   const r = db.prepare(`INSERT INTO accounts (user_id, name, email, sender_name, imap_host, imap_port, imap_secure, smtp_host, smtp_port, smtp_secure, username, password_enc, sort)
     VALUES (@user_id, @name, @email, @sender_name, @imap_host, @imap_port, @imap_secure, @smtp_host, @smtp_port, @smtp_secure, @username, @password_enc, @sort)`)
@@ -585,7 +610,7 @@ app.put('/api/accounts/:id', auth, wrap(async (req, res) => {
   const pw = b.password || storedPassword(old, a);
   const connChanged = ['imap_host', 'imap_port', 'imap_secure', 'smtp_host', 'smtp_port', 'smtp_secure', 'username'].some((k) => String(a[k]) !== String(old[k])) || !!b.password;
   if (connChanged && !b.skipTest) await testAccount(a, pw, req.user.id);
-  else if (connChanged) { await netguard.checkForUser(a.imap_host, req.user.id, 'Der IMAP-Server'); await netguard.checkForUser(a.smtp_host, req.user.id, 'Der SMTP-Server'); }
+  else if (connChanged) { await netguard.checkForUser(a.imap_host, req.user.id, 'Der IMAP-Server', { deferUnresolved: true }); await netguard.checkForUser(a.smtp_host, req.user.id, 'Der SMTP-Server', { deferUnresolved: true }); }
   db.prepare(`UPDATE accounts SET name=@name, email=@email, sender_name=@sender_name, imap_host=@imap_host, imap_port=@imap_port, imap_secure=@imap_secure,
     smtp_host=@smtp_host, smtp_port=@smtp_port, smtp_secure=@smtp_secure, username=@username, password_enc=@password_enc WHERE id=@id`)
     .run({ ...a, password_enc: encrypt(pw), id: old.id });
@@ -679,10 +704,11 @@ app.post('/api/accounts/:id/messages/archive', auth, wrap(async (req, res) => {
 app.post('/api/accounts/:id/send', auth, mailUpload, wrap(async (req, res) => {
   const data = JSON.parse(req.body.data || '{}');
   if (![...(data.to || []), ...(data.cc || []), ...(data.bcc || [])].length) throw bad('Bitte mindestens einen Empfänger angeben.');
-  res.json({ ok: true, ...await smtp.sendMail(acc(req), data, req.files) });
+  const account = acc(req);
+  res.json({ ok: true, ...await sendOnce(account, data, req.files, (mail) => smtp.sendMail(account, mail, req.files, req.mailLimits)) });
 }));
 app.post('/api/accounts/:id/draft', auth, mailUpload, wrap(async (req, res) => {
-  res.json(await smtp.saveDraft(acc(req), JSON.parse(req.body.data || '{}'), req.files));
+  res.json(await smtp.saveDraft(acc(req), JSON.parse(req.body.data || '{}'), req.files, req.mailLimits));
 }));
 
 // Empfänger-Vorschläge

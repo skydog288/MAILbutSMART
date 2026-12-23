@@ -22,7 +22,7 @@ export async function startServer(env = {}, { expectExit = false } = {}) {
   const dataDir = env.DATA_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'mbs-test-'));
   const port = await freePort();
   const base = { ...process.env, PORT: String(port), HIBP_CHECK: '0', TRUST_PROXY: '10.255.255.1', NODE_ENV: 'test' };
-  for (const k of ['ACCESS_MODE', 'HTTPS_PORT', 'LOCAL_NETWORKS', 'SETUP_TOKEN', 'SECRET_KEY', 'SECRET_KEY_FILE', 'SECRET_KEY_PREVIOUS', 'SECRET_KEY_PREVIOUS_FILE', 'ALLOWED_INTERNAL_HOSTS', 'BACKUP_KEEP', 'AUDIT_DAYS', 'APP_VERSION']) delete base[k];
+  for (const k of ['ACCESS_MODE', 'HTTPS_PORT', 'LOCAL_NETWORKS', 'SETUP_TOKEN', 'SECRET_KEY', 'SECRET_KEY_FILE', 'SECRET_KEY_PREVIOUS', 'SECRET_KEY_PREVIOUS_FILE', 'ALLOWED_INTERNAL_HOSTS', 'BACKUP_KEEP', 'AUDIT_DAYS', 'APP_VERSION', 'ALLOW_INSECURE_TRANSPORT']) delete base[k];
   const fullEnv = { ...base, ...env, DATA_DIR: dataDir };
   for (const [k, v] of Object.entries(fullEnv)) if (v === undefined) delete fullEnv[k];
 
